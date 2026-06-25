@@ -1,0 +1,323 @@
+---
+title: "RetryStrategy: Configure Failed Message Retry Behavior"
+sidebarTitle: "RetryStrategy"
+description: "RetryStrategy sets the maximum retry attempts and enables or disables retries for failed messages, controlling how Broccoli routes them to the dead-letter queue."
+---
+
+`RetryStrategy` defines how failed messages are handled across Broccoli queues. Use it to configure the number of retry attempts and whether to retry messages at all, controlling when messages are moved to the dead-letter queue.
+
+## Struct Definition
+
+```rust
+pub struct RetryStrategy {
+    pub retry_failed: bool,
+    pub attempts: Option<u8>,
+}
+
+impl Default for RetryStrategy {
+    fn default() -> Self {
+        Self {
+            retry_failed: true,
+            attempts: Some(3),
+        }
+    }
+}
+```
+
+## Fields
+
+<ParamField path="retry_failed" type="bool">
+  **Enable retries**: If `true` (default), failed messages are requeued for retry up to the configured `attempts`. If `false`, failed messages go directly to the dead-letter queue (`{topic}_failed`) after the first failure.
+</ParamField>
+
+<ParamField path="attempts" type="Option<u8>">
+  **Maximum retry attempts**: The number of times a message can be retried. If `None`, defaults to 3 attempts. After this many rejections, the message is moved to the dead-letter queue.
+</ParamField>
+
+## Constructors and Methods
+
+### RetryStrategy::new
+
+Creates a new retry strategy with default settings (3 attempts, retries enabled).
+
+```rust
+impl RetryStrategy {
+    pub const fn new() -> Self {
+        Self {
+            retry_failed: true,
+            attempts: Some(3),
+        }
+    }
+}
+```
+
+Equivalent to `RetryStrategy::default()`.
+
+### RetryStrategy::default
+
+Creates a default retry strategy (3 attempts, retries enabled).
+
+```rust
+impl Default for RetryStrategy {
+    fn default() -> Self {
+        Self {
+            retry_failed: true,
+            attempts: Some(3),
+        }
+    }
+}
+```
+
+### with_attempts
+
+Sets the maximum number of retry attempts.
+
+```rust
+pub const fn with_attempts(mut self, attempts: u8) -> Self {
+    self.attempts = Some(attempts);
+    self
+}
+```
+
+<ParamField path="attempts" type="u8" required>
+  Maximum number of retry attempts (1–255)
+</ParamField>
+
+### retry_failed
+
+Enables or disables message retrying.
+
+```rust
+pub const fn retry_failed(mut self, retry_failed: bool) -> Self {
+    self.retry_failed = retry_failed;
+    self
+}
+```
+
+<ParamField path="retry_failed" type="bool" required>
+  If `true`, enable retries; if `false`, send failed messages directly to dead-letter queue
+</ParamField>
+
+## Usage Examples
+
+### Default Strategy
+
+3 attempts, retries enabled:
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, RetryStrategy};
+
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(Default::default())
+    .build()
+    .await?;
+
+// Or equivalently:
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(RetryStrategy::new())
+    .build()
+    .await?;
+```
+
+### Custom Attempt Count
+
+5 retry attempts instead of 3:
+
+```rust
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(
+        RetryStrategy::new().with_attempts(5)
+    )
+    .build()
+    .await?;
+```
+
+### No Retries
+
+Failed messages go directly to dead-letter queue:
+
+```rust
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(
+        RetryStrategy::new().retry_failed(false)
+    )
+    .build()
+    .await?;
+```
+
+### High Retry Count
+
+Up to 10 attempts for critical jobs:
+
+```rust
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(
+        RetryStrategy::new().with_attempts(10)
+    )
+    .build()
+    .await?;
+```
+
+### Combine: Custom Attempts + Retries Disabled
+
+Contradictory but valid: retries disabled means attempts config is ignored:
+
+```rust
+let strategy = RetryStrategy::new()
+    .with_attempts(7)
+    .retry_failed(false);
+
+// Only the retry_failed(false) matters; message fails once, goes to dead-letter
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(strategy)
+    .build()
+    .await?;
+```
+
+## Dead-Letter Queue Behavior
+
+When a message exceeds its retry limit (or retries are disabled), it's moved to a dead-letter queue named `{topic}_failed`:
+
+```rust
+// Original queue: "orders"
+// Dead-letter queue: "orders_failed"
+
+// Original queue: "emails"
+// Dead-letter queue: "emails_failed"
+```
+
+### Example Retry Flow
+
+With `RetryStrategy::new().with_attempts(3)`:
+
+1. Consumer calls `reject()` on message → attempt count increments to 1 → message requeued
+2. Consumer processes again, fails, calls `reject()` → attempt count = 2 → message requeued
+3. Consumer processes again, fails, calls `reject()` → attempt count = 3 → message requeued
+4. Consumer processes again, fails, calls `reject()` → attempt count exceeds limit → message moved to `{topic}_failed`
+
+### With Retries Disabled
+
+With `RetryStrategy::new().retry_failed(false)`:
+
+1. Consumer calls `reject()` on message → message immediately moved to `{topic}_failed`
+
+## Monitoring Retry Attempts
+
+You can inspect the `attempts` field of a `BrokerMessage` to log or adjust behavior:
+
+```rust
+queue.process_messages(
+    "orders",
+    None,
+    None,
+    |msg: BrokerMessage<Order>| async move {
+        if msg.attempts > 0 {
+            eprintln!(
+                "Retry attempt {} for order {}",
+                msg.attempts, msg.task_id
+            );
+        }
+
+        match process_order(&msg.payload).await {
+            Ok(_) => {
+                println!("Order processed successfully");
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("Failed to process order: {}", e);
+                Err(BroccoliError::ProcessingFailed(e.to_string()))
+            }
+        }
+    },
+).await?;
+```
+
+## Recommendation
+
+<Tip>
+  For most workloads, **3–5 retry attempts** is a good balance:
+  - **3 attempts** (default): suitable for transient network errors or brief service unavailability
+  - **5 attempts**: for more robust handling of intermittent failures
+  - **1 attempt** (retry_failed=false): for one-off tasks where failure means drop or alert
+  - **10+ attempts**: for critical, must-succeed operations (e.g., payment processing)
+</Tip>
+
+## Builder Integration
+
+Set the strategy when building the queue:
+
+```rust
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(
+        RetryStrategy::new()
+            .with_attempts(5)
+            .retry_failed(true)
+    )
+    .pool_connections(10)
+    .enable_scheduling(true)
+    .build()
+    .await?;
+```
+
+All builder methods return `Self`, allowing for clean chaining.
+
+## Common Patterns
+
+### Development: Lenient Retry
+
+Retry many times during development to diagnose transient issues:
+
+```rust
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(RetryStrategy::new().with_attempts(10))
+    .build()
+    .await?;
+```
+
+### Production: Strict Retry
+
+Fail fast in production to trigger alerts and prevent queue buildup:
+
+```rust
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(RetryStrategy::new().with_attempts(2))
+    .build()
+    .await?;
+```
+
+### Payment Processing: Critical with Backoff
+
+High retry count for critical financial operations (manual backoff via `ConsumeOptions::consume_wait`):
+
+```rust
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(RetryStrategy::new().with_attempts(20))
+    .pool_connections(5)  // Lower concurrency for critical ops
+    .build()
+    .await?;
+```
+
+### Webhook Delivery: No Retry
+
+Webhooks should fail once; external retry logic applies:
+
+```rust
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(
+        RetryStrategy::new().retry_failed(false)
+    )
+    .build()
+    .await?;
+```
+
+## Notes
+
+- **Strategy is set at queue initialization**: All messages in that queue use the same retry strategy. To use different strategies, create multiple `BroccoliQueue` instances pointing to different topics/brokers.
+- **Attempts counter is incremented on reject**: The `BrokerMessage::attempts` field reflects how many times the message has been rejected and requeued.
+- **Dead-letter queues are not auto-purged**: You must manually consume and handle `{topic}_failed` messages to prevent them from accumulating.
+
+## Related
+
+- **BrokerMessage** — check the `attempts` field to monitor retry progress
+- **ConsumeOptions** — use `consume_wait` to add backoff during retries
+- **PublishOptions** — set `ttl` to ensure messages don't linger indefinitely during retries

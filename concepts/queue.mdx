@@ -1,0 +1,112 @@
+---
+title: "The BroccoliQueue: Central Interface to Broccoli"
+sidebarTitle: "Queue"
+description: "BroccoliQueue is Broccoli's main entry point — a cloneable, Arc-backed handle for publishing, consuming, and processing messages across broker backends."
+---
+
+## Overview
+
+`BroccoliQueue` is the primary interface you interact with when using Broccoli. It wraps the underlying `Broker` trait implementation behind an `Arc<Box<dyn Broker>>`, providing a unified, type-safe API for message operations regardless of which broker backend (Redis, RabbitMQ, or SurrealDB) you're using.
+
+Every operation—publishing messages, consuming messages, acknowledging or rejecting failures—flows through `BroccoliQueue`. Because it's backed by an Arc (atomic reference-counted pointer), `BroccoliQueue` is cheap to clone and safe to share across async tasks and threads.
+
+## Lifecycle: Builder → Build → Operate
+
+Broccoli uses the builder pattern to construct a `BroccoliQueue`:
+
+1. **Create a builder** using `BroccoliQueue::builder("broker://url")`
+2. **Configure retry strategy, connection pools, and scheduling** using builder methods
+3. **Call `.build()`** to establish the broker connection and return a ready `BroccoliQueue`
+4. **Publish and consume messages** using the resulting queue handle
+
+The builder approach ensures flexible configuration with sensible defaults.
+
+### Arc-Backed Cloning
+
+Thanks to `Arc<Box<dyn Broker>>`, cloning a `BroccoliQueue` is O(1) and thread-safe. All clones share the same underlying broker connection pool:
+
+```rust
+let queue = BroccoliQueue::builder("redis://localhost:6379").build().await?;
+let queue_clone = queue.clone();  // Cheap! Shares the same connection pool.
+
+// Safe to use in multiple tasks
+tokio::spawn({
+    let q = queue_clone;
+    async move { q.consume::<MyMessage>("my-topic", None).await }
+});
+```
+
+## Builder Pattern: BroccoliQueueBuilder
+
+`BroccoliQueueBuilder` provides a fluent interface to configure your queue before building it.
+
+### Builder Methods
+
+- **`failed_message_retry_strategy(strategy: RetryStrategy)`** — Sets how many times to retry failed messages and whether retries are enabled
+- **`pool_connections(connections: u8)`** — Configures the connection pool size for the broker
+- **`enable_scheduling(enable: bool)`** — Enables or disables message scheduling (useful for delayed/scheduled messages)
+- **`build()`** — Establishes the broker connection and returns a `BroccoliQueue`
+
+### Full Builder Example
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, RetryStrategy};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .failed_message_retry_strategy(
+            RetryStrategy::new()
+                .with_attempts(5)
+                .retry_failed(true)
+        )
+        .pool_connections(10)
+        .enable_scheduling(true)
+        .build()
+        .await?;
+
+    // queue is now ready to use
+    Ok(())
+}
+```
+
+## Queue Operations Overview
+
+`BroccoliQueue` provides the following methods for message handling:
+
+- **`publish(topic, disambiguator, message, options)`** — Publishes a single message to a topic and returns the published `BrokerMessage`
+- **`publish_batch(topic, disambiguator, messages, options)`** — Publishes multiple messages in one operation
+- **`consume(topic, options)`** — Blocks until a message is available, then returns it (does not acknowledge)
+- **`try_consume(topic, options)`** — Non-blocking: attempts to get a message immediately; returns `Option<BrokerMessage>`
+- **`consume_batch(topic, batch_size, timeout, options)`** — Attempts to consume up to `batch_size` messages within a timeout window
+- **`try_consume_batch(topic, batch_size, options)`** — Non-blocking batch consumption; returns whatever is available
+- **`acknowledge(topic, message)`** — Removes a successfully processed message from the processing queue
+- **`reject(topic, message)`** — Moves a failed message back into the retry queue (or dead-letter queue if retries exhausted)
+- **`cancel(topic, message_id)`** — Deletes a message from the queue entirely
+- **`size(queue_name)`** — Returns a map of queue names to their sizes (useful for fairness queues)
+- **`process_messages(topic, concurrency, consume_options, handler)`** — Continuously consumes and processes messages with a handler function
+- **`process_messages_with_handlers(topic, concurrency, consume_options, handler, on_success, on_error)`** — Advanced processing with separate success and error handlers
+
+## Cloning and Thread Safety
+
+`BroccoliQueue` implements `Clone` and uses `Arc` internally, so it's safe and efficient to clone:
+
+```rust
+let queue1 = BroccoliQueue::builder("redis://localhost:6379").build().await?;
+let queue2 = queue1.clone();
+let queue3 = queue1.clone();
+
+// All three queues share the same connection pool
+// Send them to different tasks:
+tokio::join!(
+    tokio::spawn(async move { queue1.publish(...).await }),
+    tokio::spawn(async move { queue2.consume(...).await }),
+    tokio::spawn(async move { queue3.process_messages(...).await })
+);
+```
+
+## See Also
+
+- [Messages](/concepts/messages) — Learn about `BrokerMessage<T>`, the message lifecycle, and type safety
+- [Brokers](/concepts/brokers) — Understand broker backends and how to choose one
+- [Retry Strategy](/concepts/retry-strategy) — Configure how Broccoli handles failed messages

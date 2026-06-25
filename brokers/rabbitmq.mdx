@@ -1,0 +1,473 @@
+---
+title: "RabbitMQ Broker: Enterprise Messaging for Broccoli"
+sidebarTitle: "RabbitMQ"
+description: "Configure Broccoli with RabbitMQ using AMQP, deadpool connection pooling, exchange-based routing, and the delayed-exchange plugin for message scheduling."
+---
+
+## Overview
+
+RabbitMQ is a powerful, enterprise-grade message broker that brings robust AMQP support to Broccoli Queue. It excels in scenarios requiring:
+- Enterprise reliability and clustering
+- Complex message routing with exchanges
+- Dead-letter exchange (DLX) for failed message handling
+- Scheduled message delivery (with the delayed-exchange plugin)
+- Multi-tenant deployments with virtual hosts
+- Persistent, durable message storage
+
+Broccoli uses **deadpool-lapin** for efficient AMQP connection pooling and channel management.
+
+## Setup
+
+### Installation
+
+Add the RabbitMQ feature to your `Cargo.toml`:
+
+```toml
+[dependencies]
+broccoli_queue = { version = "0.4.6", features = ["rabbitmq"] }
+```
+
+### Connection URL Format
+
+RabbitMQ connection URLs use the AMQP protocol:
+
+```
+amqp://username:password@host:port
+amqp://host:port  # Uses default guest:guest credentials
+```
+
+**Examples:**
+- Local RabbitMQ: `amqp://guest:guest@localhost:5672`
+- Remote with custom credentials: `amqp://user:password@rabbitmq.example.com:5672`
+
+### Starting RabbitMQ
+
+Use Docker to start RabbitMQ:
+
+```bash
+docker run -d \
+  --name rabbitmq \
+  -p 5672:5672 \
+  -p 15672:15672 \
+  rabbitmq:3-management
+```
+
+This exposes:
+- **5672:** AMQP port for message queue operations
+- **15672:** Management UI (accessible at `http://localhost:15672`, default credentials: `guest:guest`)
+
+## Message Scheduling Setup
+
+<Warning>
+Message scheduling in RabbitMQ requires the **rabbitmq-delayed-message-exchange plugin**. Without this plugin, scheduled messages will be published immediately.
+</Warning>
+
+### Installing the Delayed-Message-Exchange Plugin
+
+The plugin allows RabbitMQ to delay message delivery until a specified time. There are two approaches:
+
+#### Option 1: Use the Provided Dockerfile
+
+Broccoli includes a pre-configured `Dockerfile.rabbitmq` that installs the plugin:
+
+```dockerfile
+FROM rabbitmq:4.0.9-management
+
+# Install wget if not present
+USER root
+RUN apt-get update && apt-get install -y wget && rm -rf /var/lib/apt/lists/*
+
+# Download and install the delayed message exchange plugin
+RUN wget https://github.com/rabbitmq/rabbitmq-delayed-message-exchange/releases/download/v4.0.7/rabbitmq_delayed_message_exchange-v4.0.7.ez \
+    -O /opt/rabbitmq/plugins/rabbitmq_delayed_message_exchange-v4.0.7.ez
+
+# Set proper permissions
+RUN chown rabbitmq:rabbitmq /opt/rabbitmq/plugins/rabbitmq_delayed_message_exchange-v4.0.7.ez && \
+    chmod 644 /opt/rabbitmq/plugins/rabbitmq_delayed_message_exchange-v4.0.7.ez
+
+# Enable the plugin
+RUN rabbitmq-plugins enable rabbitmq_delayed_message_exchange
+
+# Set proper permissions for cookie file
+RUN mkdir -p /var/lib/rabbitmq && \
+    chown -R rabbitmq:rabbitmq /var/lib/rabbitmq && \
+    chmod 700 /var/lib/rabbitmq
+
+USER rabbitmq
+```
+
+Build and run:
+
+```bash
+docker build -f Dockerfile.rabbitmq -t rabbitmq-with-scheduler .
+docker run -d \
+  --name rabbitmq \
+  -p 5672:5672 \
+  -p 15672:15672 \
+  rabbitmq-with-scheduler
+```
+
+#### Option 2: Manual Installation
+
+Download the plugin from the [RabbitMQ repository](https://github.com/rabbitmq/rabbitmq-delayed-message-exchange/releases) and place it in RabbitMQ's plugins directory, then enable it:
+
+```bash
+rabbitmq-plugins enable rabbitmq_delayed_message_exchange
+```
+
+### Enabling Scheduling in Broccoli
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+
+let queue = BroccoliQueue::builder("amqp://guest:guest@localhost:5672")
+    .enable_scheduling(true)
+    .build()
+    .await?;
+```
+
+For more details, see [RabbitMQ: Scheduling Messages with RabbitMQ](https://www.rabbitmq.com/blog/2015/04/16/scheduling-messages-with-rabbitmq).
+
+## Basic Usage
+
+### Creating a Queue
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize)]
+struct MyTask {
+    id: String,
+    data: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("amqp://guest:guest@localhost:5672")
+        .pool_connections(10)
+        .build()
+        .await?;
+
+    // Publish a message
+    let task = MyTask {
+        id: "task-1".to_string(),
+        data: "process this data".to_string(),
+    };
+    queue.publish("my_queue", None, &task, None).await?;
+
+    // Consume a message
+    let message = queue.consume::<MyTask>("my_queue", None).await?;
+    println!("Received: {:?}", message);
+
+    // Acknowledge the message
+    queue.acknowledge("my_queue", message).await?;
+
+    Ok(())
+}
+```
+
+### Connection Pooling
+
+The RabbitMQ broker uses **deadpool-lapin** for connection management:
+
+```rust
+let queue = BroccoliQueue::builder("amqp://guest:guest@localhost:5672")
+    .pool_connections(20)  // Maximum pool size (default: 10)
+    .build()
+    .await?;
+```
+
+**Pool Configuration:**
+- **Default max connections:** 10
+- **Queue mode:** FIFO
+- **Connection timeout:** 2 seconds
+- **Create timeout:** 2 seconds
+- **Recycle timeout:** 2 seconds
+
+## How RabbitMQ Queues Work
+
+### Exchange and Queue Setup
+
+Broccoli automatically sets up the necessary RabbitMQ infrastructure:
+
+1. **Exchange:** `broccoli` (type: `direct` or `x-delayed-message` with scheduling enabled)
+   - Routes messages based on queue name
+   - Uses appropriate exchange type for scheduling support
+
+2. **Queues:** Named by topic
+   - Main queue: `{topic}`
+   - Failed queue: `{topic}_failed` (for dead-letter exchange routing)
+
+3. **Dead-Letter Exchange (DLX):** Automatically configured
+   - Failed messages are routed to `{topic}_failed`
+   - Provides automatic handling of failed messages
+
+### Message Publishing
+
+```rust
+use broccoli_queue::queue::PublishOptions;
+
+let options = PublishOptions {
+    priority: Some(3),
+    ttl: Some(Duration::from_secs(3600)),
+    ..Default::default()
+};
+
+queue.publish("tasks", None, &task, Some(options)).await?;
+```
+
+### Message Consumption
+
+```rust
+use broccoli_queue::queue::ConsumeOptions;
+
+let options = ConsumeOptions {
+    auto_ack: Some(false),  // Manual acknowledgment recommended
+    ..Default::default()
+};
+
+let message = queue.consume::<MyTask>("tasks", Some(options)).await?;
+```
+
+## Priority Ordering
+
+RabbitMQ supports message priority via AMQP headers:
+
+- **Priority range:** 1–5 (1 = lowest, 5 = highest)
+- **Default:** 5
+
+```rust
+let options = PublishOptions {
+    priority: Some(1),  // Highest priority
+    ..Default::default()
+};
+
+queue.publish("tasks", None, &task, Some(options)).await?;
+```
+
+High-priority messages are delivered before lower-priority ones.
+
+## Message Scheduling
+
+Schedule message delivery with delays or specific timestamps:
+
+```rust
+use broccoli_queue::queue::PublishOptions;
+use std::time::Duration;
+
+// Delay message delivery
+let options = PublishOptions {
+    delay: Some(Duration::from_secs(300)),  // 5 minutes
+    ..Default::default()
+};
+queue.publish("tasks", None, &task, Some(options)).await?;
+
+// Schedule at a specific time
+use time::OffsetDateTime;
+
+let when = OffsetDateTime::now_utc() + time::Duration::hours(2);
+let options = PublishOptions {
+    scheduled_at: Some(when),
+    ..Default::default()
+};
+queue.publish("tasks", None, &task, Some(options)).await?;
+```
+
+<Warning>
+Scheduling requires both:
+1. The `enable_scheduling(true)` configuration
+2. The rabbitmq-delayed-message-exchange plugin installed on the RabbitMQ server
+
+Without the plugin, scheduling options are silently ignored and messages are delivered immediately.
+</Warning>
+
+## Message TTL and Expiration
+
+Set a time-to-live for messages:
+
+```rust
+let options = PublishOptions {
+    ttl: Some(Duration::from_secs(3600)),  // 1 hour
+    ..Default::default()
+};
+
+queue.publish("tasks", None, &task, Some(options)).await?;
+```
+
+## Error Handling and Retries
+
+Failed messages are automatically retried and eventually sent to the failed queue:
+
+```rust
+let queue = BroccoliQueue::builder("amqp://guest:guest@localhost:5672")
+    .retry_attempts(3)  // Default: 3
+    .retry_failed(true) // Default: true
+    .build()
+    .await?;
+```
+
+**Retry Logic:**
+- Message rejected → re-published to the main queue
+- Attempts counter incremented with each retry
+- After max attempts → moved to failed queue via DLX
+
+## Limitations
+
+### No Fairness Queuing
+
+<Note>
+RabbitMQ broker does **not support fairness queuing**. Messages are processed in FIFO order regardless of source. If you need fairness, consider using the Redis broker instead.
+</Note>
+
+### No Message Position Information
+
+<Note>
+The `get_message_position()` method is not implemented for RabbitMQ and returns `NotImplemented`. Use alternative tracking mechanisms if you need message position information.
+</Note>
+
+## Complete Example
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, PublishOptions, ConsumeOptions};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EmailTask {
+    recipient: String,
+    subject: String,
+    body: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Create queue
+    let queue = BroccoliQueue::builder("amqp://guest:guest@localhost:5672")
+        .pool_connections(10)
+        .enable_scheduling(true)
+        .retry_attempts(5)
+        .build()
+        .await?;
+
+    // Publish an immediate task
+    let task = EmailTask {
+        recipient: "user@example.com".to_string(),
+        subject: "Hello".to_string(),
+        body: "Welcome!".to_string(),
+    };
+    queue.publish("emails", None, &task, None).await?;
+
+    // Publish a delayed task
+    let delayed_task = EmailTask {
+        recipient: "admin@example.com".to_string(),
+        subject: "Report".to_string(),
+        body: "Daily report attached".to_string(),
+    };
+    let options = PublishOptions {
+        delay: Some(Duration::from_secs(60)),
+        priority: Some(5),
+        ..Default::default()
+    };
+    queue.publish("emails", None, &delayed_task, Some(options)).await?;
+
+    // Consume and process tasks
+    let consume_options = ConsumeOptions {
+        auto_ack: Some(false),
+        ..Default::default()
+    };
+
+    loop {
+        match queue.consume::<EmailTask>("emails", Some(consume_options.clone())).await {
+            Ok(message) => {
+                println!("Sending email to: {}", message.payload.recipient);
+                
+                // Process the task
+                if send_email(&message.payload).await {
+                    queue.acknowledge("emails", message).await?;
+                } else {
+                    queue.reject("emails", message).await?;
+                }
+            }
+            Err(e) => {
+                eprintln!("Error consuming message: {}", e);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
+async fn send_email(task: &EmailTask) -> bool {
+    // Simulate email sending
+    println!("Sending to {}: {}", task.recipient, task.subject);
+    true
+}
+```
+
+## Performance Considerations
+
+### Benchmarks
+
+Broccoli's RabbitMQ broker provides reliable throughput:
+- **100 messages:** ~2,000–3,000 ops/sec
+- **1,000 messages:** ~3,000–4,000 ops/sec
+- **10,000 messages:** ~4,000–5,000 ops/sec
+
+Performance depends on:
+- RabbitMQ server capacity and network latency
+- Message size
+- Connection pool configuration
+- Number of acknowledged vs. auto-ack messages
+
+### Optimization Tips
+
+1. **Use appropriate pool size** for concurrency:
+   ```rust
+   .pool_connections(20)
+   ```
+
+2. **Consider auto-ack for fire-and-forget** tasks:
+   ```rust
+   auto_ack: Some(true)
+   ```
+
+3. **Use priority strategically** to manage queue load
+
+4. **Monitor RabbitMQ management UI** at `http://localhost:15672`
+
+## Troubleshooting
+
+### Connection Refused
+
+If you get "Failed to connect" errors:
+
+1. Verify RabbitMQ is running: `docker ps | grep rabbitmq`
+2. Check credentials in connection URL
+3. Verify ports 5672 (AMQP) are accessible
+4. Check firewall rules
+
+### Scheduling Not Working
+
+If messages are published immediately despite scheduling configuration:
+
+1. Verify plugin is enabled: Check RabbitMQ logs for `rabbitmq_delayed_message_exchange`
+2. Ensure `enable_scheduling(true)` is set in Broccoli configuration
+3. Verify exchange type is `x-delayed-message` in management UI
+
+### Message Buildup in Failed Queue
+
+Monitor the failed queue in the management UI:
+
+1. Log into management UI: `http://localhost:15672`
+2. Navigate to "Queues" tab
+3. Check `{topic}_failed` queue size
+4. Investigate and requeue failed messages as needed
+
+### High Memory Usage
+
+If RabbitMQ memory usage is growing:
+
+1. Check for unacknowledged messages
+2. Ensure consumers are acknowledging messages
+3. Consider increasing `max_age_ms` for message TTL
+4. Monitor queue sizes and implement backpressure

@@ -1,0 +1,360 @@
+---
+title: "ConsumeOptions: Control Message Consumption Behavior"
+sidebarTitle: "ConsumeOptions"
+description: "ConsumeOptions configures auto-acknowledgment, fairness queue routing, inter-loop sleep duration, and post-handler acknowledge behavior for consumers."
+---
+
+`ConsumeOptions` provides fine-grained control over how messages are consumed from the queue. Use it to enable auto-acknowledgment, route messages fairly across disambiguators, control loop behavior in `process_messages`, and manage post-handler acknowledgment.
+
+## Struct Definition
+
+```rust
+#[derive(Debug, Clone)]
+pub struct ConsumeOptions {
+    pub auto_ack: Option<bool>,
+    pub fairness: Option<bool>,
+    pub consume_wait: Option<std::time::Duration>,
+    pub handler_ack: Option<bool>,
+}
+
+impl Default for ConsumeOptions {
+    fn default() -> Self {
+        Self {
+            auto_ack: Some(false),
+            fairness: None,
+            consume_wait: None,
+            handler_ack: Some(true),
+        }
+    }
+}
+```
+
+## Fields
+
+<ParamField path="auto_ack" type="Option<bool>">
+  **Auto-acknowledgment**: If `true`, messages are automatically acknowledged immediately upon consumption, before being returned to the caller. If `false` (default), you must manually call `acknowledge()` or `reject()`. Attempting to manually acknowledge or reject a message that was auto-acked results in an error.
+</ParamField>
+
+<ParamField path="fairness" type="Option<bool>">
+  **Fairness queue routing**: If `true`, the consumer pulls messages in a round-robin fashion from fairness sub-queues (one per `disambiguator`), ensuring all publishers get equal processing attention. Only supported by the Redis broker. Default is `None` (fairness disabled).
+</ParamField>
+
+<ParamField path="consume_wait" type="Option<std::time::Duration>">
+  **Loop sleep duration**: In tight consumer loops (especially in `process_messages`), sleep for this duration between iterations to allow tokio task cancellation. Default is zero (no sleep). Recommended: set to a small non-zero value (e.g., 10ms) if tasks may need to be cancelled.
+</ParamField>
+
+<ParamField path="handler_ack" type="Option<bool>">
+  **Post-handler acknowledgment**: If `true` (default), messages are automatically acknowledged after successful handler execution in `process_messages` or `process_messages_with_handlers`. If `false`, the message remains unconsumed after handler completion, allowing external code (e.g., a separate reaper process) to manage acknowledgment. Only relevant for handler-based processing; does not affect manual `acknowledge()` calls.
+</ParamField>
+
+## Builder Pattern
+
+### ConsumeOptions::builder
+
+Creates a new `ConsumeOptionsBuilder`.
+
+```rust
+impl ConsumeOptions {
+    pub const fn builder() -> ConsumeOptionsBuilder
+}
+```
+
+### ConsumeOptionsBuilder Methods
+
+All builder methods return `Self` for chaining.
+
+#### auto_ack
+
+Enables or disables automatic acknowledgment on consumption.
+
+```rust
+pub const fn auto_ack(mut self, auto_ack: bool) -> Self
+```
+
+#### fairness
+
+Enables or disables fairness queue routing.
+
+```rust
+pub const fn fairness(mut self, fairness: bool) -> Self
+```
+
+#### consume_wait
+
+Sets the sleep duration between loop iterations.
+
+```rust
+pub const fn consume_wait(mut self, consume_wait: std::time::Duration) -> Self
+```
+
+#### handler_ack
+
+Enables or disables automatic acknowledgment after handler success.
+
+```rust
+pub const fn handler_ack(mut self, followup: bool) -> Self
+```
+
+#### build
+
+Constructs the `ConsumeOptions` with the configured values.
+
+```rust
+pub const fn build(self) -> ConsumeOptions
+```
+
+## Examples
+
+### Default Behavior
+
+No auto-ack; must manually acknowledge or reject messages:
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, ConsumeOptions};
+
+let queue = BroccoliQueue::builder("redis://localhost:6379").build().await?;
+
+// Default options (equivalent to passing None)
+let msg = queue.consume("jobs", Some(ConsumeOptions::default())).await?;
+
+// Must manually acknowledge
+queue.acknowledge("jobs", msg).await?;
+```
+
+### Auto-Acknowledge on Consume
+
+Message is automatically acknowledged immediately upon retrieval:
+
+```rust
+let options = ConsumeOptions::builder()
+    .auto_ack(true)
+    .build();
+
+let msg = queue.consume("jobs", Some(options)).await?;
+// Message is already acknowledged, cannot call acknowledge() or reject()
+// queue.acknowledge("jobs", msg).await?;  // ❌ Error
+```
+
+### Fairness Queue Routing
+
+Round-robin consumption from fairness sub-queues (Redis only):
+
+```rust
+// Publisher sends messages with different disambiguators
+queue.publish("tasks", Some("user-1".into()), &task1, None).await?;
+queue.publish("tasks", Some("user-2".into()), &task2, None).await?;
+queue.publish("tasks", Some("user-1".into()), &task3, None).await?;
+
+// Consumer with fairness enabled processes from each user equally
+let options = ConsumeOptions::builder()
+    .fairness(true)
+    .build();
+
+// Messages are consumed in a round-robin: task1 (user-1), task2 (user-2), task3 (user-1)
+let msg1 = queue.consume("tasks", Some(options.clone())).await?;  // user-1
+let msg2 = queue.consume("tasks", Some(options.clone())).await?;  // user-2
+let msg3 = queue.consume("tasks", Some(options.clone())).await?;  // user-1
+```
+
+### Loop Control with consume_wait
+
+Allow task cancellation in `process_messages` by sleeping between iterations:
+
+```rust
+use std::time::Duration;
+
+let options = ConsumeOptions::builder()
+    .consume_wait(Duration::from_millis(10))
+    .build();
+
+// This task can now be cancelled every 10ms by tokio
+tokio::spawn(async move {
+    queue.process_messages(
+        "jobs",
+        None,
+        Some(options),
+        |msg| async move {
+            println!("Processing: {:?}", msg.payload);
+            Ok(())
+        },
+    ).await
+});
+```
+
+### Manual Handler Acknowledgment
+
+Useful for handlers that spawn long-running background tasks:
+
+```rust
+let options = ConsumeOptions::builder()
+    .handler_ack(false)  // Don't auto-ack after handler
+    .build();
+
+queue.process_messages(
+    "background-jobs",
+    Some(3),
+    Some(options),
+    |msg| async move {
+        // Spawn a long-running task that will ack/reject later
+        tokio::spawn(async move {
+            match do_background_work(&msg.payload).await {
+                Ok(_) => {
+                    // Manually acknowledge in the background task
+                    // (would need queue clone for this)
+                    println!("Background task succeeded");
+                }
+                Err(e) => {
+                    eprintln!("Background task failed: {}", e);
+                }
+            }
+        });
+        Ok(())  // Handler returns immediately
+    },
+).await?;
+```
+
+### Combined: Auto-Ack + Fairness
+
+```rust
+let options = ConsumeOptions::builder()
+    .auto_ack(true)
+    .fairness(true)
+    .build();
+
+let msg = queue.consume("tasks", Some(options)).await?;
+// Message is auto-acknowledged and consumed from fairness sub-queue
+```
+
+### Combined: Loop Sleep + Handler Ack Control
+
+```rust
+use std::time::Duration;
+
+let options = ConsumeOptions::builder()
+    .consume_wait(Duration::from_millis(50))
+    .handler_ack(false)
+    .build();
+
+queue.process_messages(
+    "tasks",
+    Some(5),
+    Some(options),
+    |msg| async move {
+        // Handler logic; not auto-acked on success
+        do_work(&msg.payload).await
+    },
+).await?;
+```
+
+## Default Values
+
+```rust
+ConsumeOptions {
+    auto_ack: Some(false),           // Manual ack/reject required
+    fairness: None,                  // Fairness disabled
+    consume_wait: None,              // No sleep between iterations
+    handler_ack: Some(true),         // Auto-ack after handler success
+}
+```
+
+## Use Cases and Patterns
+
+### Pattern: Manual Acknowledge with Validation
+
+When you want to validate before acknowledging:
+
+```rust
+let options = ConsumeOptions::builder()
+    .auto_ack(false)
+    .build();
+
+let msg = queue.consume("orders", Some(options)).await?;
+
+// Validate the order
+if is_valid_order(&msg.payload).await {
+    queue.acknowledge("orders", msg).await?;
+} else {
+    eprintln!("Invalid order: {:?}", msg.payload);
+    queue.reject("orders", msg).await?;
+}
+```
+
+### Pattern: Separate Reaper Process
+
+When a separate process handles acknowledgment after async work completes:
+
+```rust
+// Main processor: handler_ack(false)
+let options = ConsumeOptions::builder()
+    .handler_ack(false)
+    .build();
+
+queue.process_messages(
+    "async-work",
+    Some(3),
+    Some(options),
+    |msg| async move {
+        // Spawn async work; handler returns immediately
+        let task_id = msg.task_id;
+        tokio::spawn(async move {
+            match perform_async_work().await {
+                Ok(_) => {
+                    // Work succeeded; notify or store for reaper
+                    store_completion(task_id).await;
+                }
+                Err(e) => {
+                    // Work failed; store error for reaper
+                    store_error(task_id, e).await;
+                }
+            }
+        });
+        Ok(())
+    },
+).await?;
+
+// Separate reaper task handles final ack/reject
+// (requires queue clone and message info)
+```
+
+### Pattern: High-Throughput Processing with Task Cancellation
+
+```rust
+use std::time::Duration;
+
+let options = ConsumeOptions::builder()
+    .consume_wait(Duration::from_millis(5))
+    .build();
+
+let handle = tokio::spawn(async move {
+    queue.process_messages(
+        "fast-jobs",
+        Some(10),
+        Some(options),
+        |msg| async move {
+            quick_operation(&msg.payload).await
+        },
+    ).await
+});
+
+// Can now cancel handle cleanly
+tokio::time::sleep(Duration::from_secs(5)).await;
+handle.abort();  // Will interrupt within ~5ms
+```
+
+## Important Notes
+
+<Note>
+  **Auto-ack and manual operations are mutually exclusive**: If you enable `auto_ack(true)`, attempting to call `acknowledge()` or `reject()` on the same message will return an error.
+</Note>
+
+<Note>
+  **Fairness routing (Redis only)**: Not supported on RabbitMQ or SurrealDB. Setting `fairness(true)` is silently ignored on non-Redis brokers.
+</Note>
+
+<Note>
+  **handler_ack only affects handler-based processing**: In `process_messages` and `process_messages_with_handlers`, setting `handler_ack(false)` prevents auto-acknowledgment on success. Manual `acknowledge()` calls are always respected.
+</Note>
+
+<Tip>
+  For graceful shutdown of concurrent message processors, set `consume_wait` to a small non-zero value (10–50ms) and monitor task handles for cancellation signals.
+</Tip>

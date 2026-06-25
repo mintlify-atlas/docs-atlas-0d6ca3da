@@ -1,0 +1,86 @@
+---
+title: "Broccoli: Async Message Queue Library for Rust"
+sidebarTitle: "Introduction"
+description: "Broccoli is an async Rust message queue library with Redis, RabbitMQ, and SurrealDB backends, type-safe generics, and configurable retry strategies."
+---
+
+Broccoli is a robust, asynchronous message queue library for Rust, designed as a modern Rust alternative to Python's Celery. If you've used Celery to build distributed task processing systems, Broccoli brings that same powerful abstraction to Rust with the added benefits of type safety, zero-cost abstractions, and blazing-fast performance. Whether you're building microservices, background job systems, or event-driven architectures, Broccoli provides a production-ready foundation for reliable, scalable message processing.
+
+## Key Features
+
+<CardGroup cols={2}>
+  <Card title="Async Tokio-Based Processing" icon="zap">
+    Leverages async/await and the Tokio runtime for non-blocking, concurrent message handling that scales effortlessly across your infrastructure.
+  </Card>
+  <Card title="Multiple Broker Backends" icon="server">
+    Choose from Redis, RabbitMQ, or SurrealDB backends depending on your deployment model and existing infrastructure.
+  </Card>
+  <Card title="Type-Safe Generics" icon="shield">
+    Full type safety with serde serialization/deserialization. Your message types are enforced at compile time, catching errors early.
+  </Card>
+  <Card title="Connection Pooling" icon="database">
+    Efficient connection pooling built-in to minimize overhead and maximize throughput for high-volume message processing.
+  </Card>
+  <Card title="Configurable Retry Strategies" icon="repeat">
+    Flexible retry policies with customizable attempt limits and backoff strategies to handle transient failures gracefully.
+  </Card>
+  <Card title="Message Scheduling" icon="calendar">
+    Defer message processing with delays or scheduled times—perfect for task scheduling, delayed notifications, and time-sensitive workflows.
+  </Card>
+  <Card title="Fairness Queuing" icon="scale-balanced">
+    Distribute work fairly across different message sources with built-in fairness queuing to prevent starvation.
+  </Card>
+  <Card title="Batch Operations" icon="layers">
+    Publish and consume messages in batches for improved efficiency and reduced network roundtrips.
+  </Card>
+  <Card title="Management API" icon="sliders">
+    Monitor queue status, retrieve queue sizes, and track message processing metrics (with the `management` feature).
+  </Card>
+</CardGroup>
+
+## Architecture
+
+Broccoli follows a clean, modular architecture:
+
+- **`BroccoliQueue`**: The main public API that applications interact with. It provides methods for publishing, consuming, and processing messages.
+- **`Broker` trait**: A pluggable abstraction layer that defines the interface any message broker backend must implement.
+- **Backend implementations**: Concrete implementations for Redis, RabbitMQ, and SurrealDB, each handling the specifics of their respective systems.
+
+This architecture makes it simple to switch backends or add new ones without changing your application code. Simply enable a different feature flag and update your connection URL.
+
+## Why Broccoli? A Rust Take on Celery
+
+If you're familiar with Python's Celery, you'll feel right at home with Broccoli. The core concepts are identical:
+
+- **Producers** publish messages (tasks) to queues
+- **Consumers** process those messages with custom handlers
+- **Brokers** (Redis, RabbitMQ, etc.) store and distribute messages
+- **Retry strategies** handle transient failures automatically
+
+But Broccoli takes these proven patterns and brings them to Rust:
+
+| Feature | Celery (Python) | Broccoli (Rust) |
+|---------|-----------------|-----------------|
+| **Type Safety** | Runtime errors | Compile-time errors |
+| **Performance** | Good | Excellent |
+| **Memory** | Higher overhead | Minimal overhead |
+| **Concurrency** | GIL-limited threads | True async concurrency |
+| **Ease of Use** | Simple decorators | Builder pattern + type generics |
+
+<Note>
+  Broccoli requires at least one broker feature to be enabled. At compile time, you must specify `redis`, `rabbitmq`, and/or `surrealdb`. Attempting to compile without at least one of these features will result in a compile error.
+</Note>
+
+## Quick Navigation
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" href="/quickstart" icon="rocket">
+    Get up and running with Broccoli in under five minutes. Learn the basics of publishing and consuming messages.
+  </Card>
+  <Card title="Installation" href="/installation" icon="download">
+    Install Broccoli in your Rust project and choose your preferred broker backend.
+  </Card>
+  <Card title="API Reference" href="/api/broccoli-queue" icon="code">
+    Detailed API documentation for all public types and methods.
+  </Card>
+</CardGroup>

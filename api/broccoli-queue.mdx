@@ -1,0 +1,618 @@
+---
+title: "BroccoliQueue: Full API Method Reference"
+sidebarTitle: "BroccoliQueue"
+description: "Complete reference for BroccoliQueue methods: publish, consume, acknowledge, reject, cancel, size, process_messages, and process_messages_with_handlers."
+---
+
+BroccoliQueue is the main entry point for interacting with Broccoli, an async message queue library for Rust. It provides methods for publishing, consuming, and processing messages across multiple broker backends (Redis, RabbitMQ, SurrealDB). The struct implements `Clone` and is backed by an `Arc`, making it safe and efficient to share across async tasks and threads.
+
+## struct BroccoliQueue
+
+The core queue interface for message broker operations. BroccoliQueue is a cloneable handle that wraps an `Arc<Box<dyn Broker>>`, allowing it to be cheaply cloned and shared across concurrent tasks without contention.
+
+```rust
+pub struct BroccoliQueue {
+    broker: Arc<Box<dyn Broker>>,
+}
+
+impl Clone for BroccoliQueue {
+    fn clone(&self) -> Self { /* ... */ }
+}
+```
+
+## BroccoliQueue::builder
+
+Creates a new builder for configuring and constructing a BroccoliQueue instance.
+
+<ParamField path="broker_url" type="impl Into<String>" required>
+  The URL of the message broker. Examples: `redis://localhost:6379`, `amqp://guest:guest@localhost:5672`, `ws://localhost:8000`
+</ParamField>
+
+```rust
+pub fn builder(broker_url: impl Into<String>) -> BroccoliQueueBuilder
+```
+
+Returns a `BroccoliQueueBuilder` configured with the provided URL.
+
+```rust
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(RetryStrategy::new().with_attempts(5))
+    .pool_connections(10)
+    .enable_scheduling(true)
+    .build()
+    .await?;
+```
+
+## BroccoliQueueBuilder Methods
+
+All builder methods return `Self` for method chaining.
+
+### failed_message_retry_strategy
+
+Configures the retry behavior for failed messages.
+
+<ParamField path="strategy" type="RetryStrategy" required>
+  The retry strategy defining max attempts and whether to retry failed messages
+</ParamField>
+
+```rust
+pub const fn failed_message_retry_strategy(mut self, strategy: RetryStrategy) -> Self
+```
+
+### pool_connections
+
+Sets the number of connections to maintain in the connection pool.
+
+<ParamField path="connections" type="u8" required>
+  Number of pooled connections (default: 10)
+</ParamField>
+
+```rust
+pub const fn pool_connections(mut self, connections: u8) -> Self
+```
+
+### enable_scheduling
+
+Enables or disables message scheduling (delayed delivery and scheduled publishing).
+
+<ParamField path="enable_scheduling" type="bool" required>
+  If `true`, enables scheduling support. Note: RabbitMQ requires the delayed-exchange plugin.
+</ParamField>
+
+```rust
+pub const fn enable_scheduling(mut self, enable_scheduling: bool) -> Self
+```
+
+### build
+
+Constructs the BroccoliQueue instance with the configured settings.
+
+```rust
+pub async fn build(self) -> Result<BroccoliQueue, BroccoliError>
+```
+
+```rust
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .pool_connections(5)
+    .build()
+    .await?;
+```
+
+## BroccoliQueue::publish
+
+Publishes a single message to the specified topic.
+
+<ParamField path="topic" type="&str" required>
+  The name of the topic or queue to publish to
+</ParamField>
+
+<ParamField path="disambiguator" type="Option<String>" required>
+  Optional sub-queue key for fairness routing (use when enabling fairness in ConsumeOptions)
+</ParamField>
+
+<ParamField path="message" type="&T" required>
+  The message payload to publish (must implement Serialize and DeserializeOwned)
+</ParamField>
+
+<ParamField path="options" type="Option<PublishOptions>" required>
+  Optional publish configuration (TTL, priority, delay, scheduling)
+</ParamField>
+
+```rust
+pub async fn publish<T: Clone + serde::Serialize + serde::de::DeserializeOwned>(
+    &self,
+    topic: &str,
+    disambiguator: Option<String>,
+    message: &T,
+    options: Option<PublishOptions>,
+) -> Result<BrokerMessage<T>, BroccoliError>
+```
+
+Returns the published `BrokerMessage<T>` with an auto-generated `task_id` and `attempts: 0`.
+
+```rust
+#[derive(Serialize, Deserialize, Clone)]
+struct Job {
+    id: String,
+    name: String,
+}
+
+let job = Job {
+    id: "job-123".to_string(),
+    name: "process_data".to_string(),
+};
+
+let broker_msg = queue.publish(
+    "jobs",
+    Some("user-42".to_string()),
+    &job,
+    Some(PublishOptions::builder()
+        .priority(1)
+        .build()
+    )
+).await?;
+
+println!("Published with task_id: {}", broker_msg.task_id);
+```
+
+## BroccoliQueue::publish_batch
+
+Publishes multiple messages to the specified topic in a batch operation.
+
+<ParamField path="topic" type="&str" required>
+  The name of the topic or queue
+</ParamField>
+
+<ParamField path="disambiguator" type="Option<String>" required>
+  Optional sub-queue key for fairness routing
+</ParamField>
+
+<ParamField path="messages" type="impl IntoIterator<Item = T>" required>
+  An iterator over message payloads to publish
+</ParamField>
+
+<ParamField path="options" type="Option<PublishOptions>" required>
+  Optional publish configuration applied to all messages in the batch
+</ParamField>
+
+```rust
+pub async fn publish_batch<T: Clone + serde::Serialize + serde::de::DeserializeOwned>(
+    &self,
+    topic: &str,
+    disambiguator: Option<String>,
+    messages: impl IntoIterator<Item = T>,
+    options: Option<PublishOptions>,
+) -> Result<Vec<BrokerMessage<T>>, BroccoliError>
+```
+
+Returns a vector of published `BrokerMessage<T>` instances.
+
+```rust
+let jobs = vec![
+    Job { id: "1".to_string(), name: "job1".to_string() },
+    Job { id: "2".to_string(), name: "job2".to_string() },
+];
+
+let broker_msgs = queue.publish_batch(
+    "jobs",
+    None,
+    jobs,
+    None,
+).await?;
+
+println!("Published {} messages", broker_msgs.len());
+```
+
+## BroccoliQueue::consume
+
+Blocks and consumes a single message from the specified topic. This method will wait indefinitely until a message is available.
+
+<Note>
+  This method does **not** automatically acknowledge the message. Use `acknowledge()` to remove it from the processing queue, or `reject()` to move it to the failed queue.
+</Note>
+
+<ParamField path="topic" type="&str" required>
+  The name of the topic or queue to consume from
+</ParamField>
+
+<ParamField path="options" type="Option<ConsumeOptions>" required>
+  Optional consumption configuration (auto-ack, fairness, handler_ack)
+</ParamField>
+
+```rust
+pub async fn consume<T: Clone + serde::Serialize + serde::de::DeserializeOwned>(
+    &self,
+    topic: &str,
+    options: Option<ConsumeOptions>,
+) -> Result<BrokerMessage<T>, BroccoliError>
+```
+
+Returns a `BrokerMessage<T>` with the consumed message and current `attempts` count.
+
+```rust
+let msg: BrokerMessage<Job> = queue.consume(
+    "jobs",
+    Some(ConsumeOptions::builder().auto_ack(false).build())
+).await?;
+
+println!("Consumed job: {}, attempts: {}", msg.payload.name, msg.attempts);
+queue.acknowledge("jobs", msg).await?;
+```
+
+## BroccoliQueue::try_consume
+
+Attempts to consume a message without blocking. Returns immediately if no message is available.
+
+<Note>
+  This is a non-blocking operation. If the queue is empty, it returns `Ok(None)`.
+</Note>
+
+<ParamField path="topic" type="&str" required>
+  The name of the topic or queue to consume from
+</ParamField>
+
+<ParamField path="options" type="Option<ConsumeOptions>" required>
+  Optional consumption configuration
+</ParamField>
+
+```rust
+pub async fn try_consume<T: Clone + serde::Serialize + serde::de::DeserializeOwned>(
+    &self,
+    topic: &str,
+    options: Option<ConsumeOptions>,
+) -> Result<Option<BrokerMessage<T>>, BroccoliError>
+```
+
+Returns `Ok(Some(BrokerMessage<T>))` if a message was available, `Ok(None)` if the queue was empty.
+
+```rust
+match queue.try_consume::<Job>("jobs", None).await? {
+    Some(msg) => println!("Got message: {:?}", msg.payload),
+    None => println!("No messages available"),
+}
+```
+
+## BroccoliQueue::consume_batch
+
+Blocks and consumes up to `batch_size` messages within the specified timeout duration.
+
+<ParamField path="topic" type="&str" required>
+  The name of the topic or queue
+</ParamField>
+
+<ParamField path="batch_size" type="usize" required>
+  Maximum number of messages to consume
+</ParamField>
+
+<ParamField path="timeout" type="time::Duration" required>
+  How long to wait for the batch to be consumed
+</ParamField>
+
+<ParamField path="options" type="Option<ConsumeOptions>" required>
+  Optional consumption configuration
+</ParamField>
+
+```rust
+pub async fn consume_batch<T: Clone + serde::Serialize + serde::de::DeserializeOwned>(
+    &self,
+    topic: &str,
+    batch_size: usize,
+    timeout: time::Duration,
+    options: Option<ConsumeOptions>,
+) -> Result<Vec<BrokerMessage<T>>, BroccoliError>
+```
+
+Returns a vector of consumed messages (may contain fewer than `batch_size` if timeout is reached).
+
+```rust
+use time::Duration;
+
+let messages = queue.consume_batch::<Job>(
+    "jobs",
+    10,
+    Duration::seconds(5),
+    None,
+).await?;
+
+println!("Consumed {} messages within 5 seconds", messages.len());
+```
+
+## BroccoliQueue::try_consume_batch
+
+Attempts to consume up to `batch_size` messages without blocking.
+
+<ParamField path="topic" type="&str" required>
+  The name of the topic or queue
+</ParamField>
+
+<ParamField path="batch_size" type="usize" required>
+  Maximum number of messages to attempt consuming
+</ParamField>
+
+<ParamField path="options" type="Option<ConsumeOptions>" required>
+  Optional consumption configuration
+</ParamField>
+
+```rust
+pub async fn try_consume_batch<T: Clone + serde::Serialize + serde::de::DeserializeOwned>(
+    &self,
+    topic: &str,
+    batch_size: usize,
+    options: Option<ConsumeOptions>,
+) -> Result<Vec<BrokerMessage<T>>, BroccoliError>
+```
+
+Returns a vector of available messages (may be empty if queue is empty).
+
+```rust
+let messages = queue.try_consume_batch::<Job>("jobs", 5, None).await?;
+for msg in messages {
+    // Process each message
+    queue.acknowledge("jobs", msg).await?;
+}
+```
+
+## BroccoliQueue::acknowledge
+
+Acknowledges the successful processing of a message, removing it from the processing queue.
+
+<ParamField path="topic" type="&str" required>
+  The name of the topic or queue
+</ParamField>
+
+<ParamField path="message" type="BrokerMessage<T>" required>
+  The message to acknowledge
+</ParamField>
+
+```rust
+pub async fn acknowledge<T: Clone + serde::Serialize + serde::de::DeserializeOwned>(
+    &self,
+    topic: &str,
+    message: BrokerMessage<T>,
+) -> Result<(), BroccoliError>
+```
+
+```rust
+let msg: BrokerMessage<Job> = queue.consume("jobs", None).await?;
+// Process the message...
+queue.acknowledge("jobs", msg).await?;
+```
+
+## BroccoliQueue::reject
+
+Rejects a message, moving it back to the processing queue (or to the failed queue if max retries exceeded).
+
+<ParamField path="topic" type="&str" required>
+  The name of the topic or queue
+</ParamField>
+
+<ParamField path="message" type="BrokerMessage<T>" required>
+  The message to reject
+</ParamField>
+
+```rust
+pub async fn reject<T: Clone + serde::Serialize + serde::de::DeserializeOwned>(
+    &self,
+    topic: &str,
+    message: BrokerMessage<T>,
+) -> Result<(), BroccoliError>
+```
+
+```rust
+let msg: BrokerMessage<Job> = queue.consume("jobs", None).await?;
+if let Err(e) = process_job(&msg.payload).await {
+    eprintln!("Processing failed: {}", e);
+    queue.reject("jobs", msg).await?;
+}
+```
+
+## BroccoliQueue::cancel
+
+Cancels and permanently deletes a message from the queue by its ID.
+
+<ParamField path="topic" type="&str" required>
+  The name of the topic or queue
+</ParamField>
+
+<ParamField path="message_id" type="String" required>
+  The UUID of the message to cancel (typically from `BrokerMessage::task_id`)
+</ParamField>
+
+```rust
+pub async fn cancel(&self, topic: &str, message_id: String) -> Result<(), BroccoliError>
+```
+
+```rust
+queue.cancel("jobs", broker_msg.task_id.to_string()).await?;
+```
+
+## BroccoliQueue::size
+
+Retrieves the current size of the queue(s). For fairness queues, returns a map of each disambiguator sub-queue and its size.
+
+<ParamField path="queue_name" type="&str" required>
+  The name of the queue
+</ParamField>
+
+```rust
+pub async fn size(
+    &self,
+    queue_name: &str,
+) -> Result<std::collections::HashMap<String, u64>, BroccoliError>
+```
+
+Returns a `HashMap<String, u64>` mapping queue names to their message counts.
+
+```rust
+let sizes = queue.size("jobs").await?;
+for (queue_name, count) in sizes {
+    println!("{}: {} messages", queue_name, count);
+}
+```
+
+## BroccoliQueue::process_messages
+
+Spawns an async message processor that continuously consumes messages and applies a handler function. This method runs indefinitely.
+
+<Note>
+  Type `T` must implement `Clone + Serialize + DeserializeOwned + Send + 'static`.
+</Note>
+
+<ParamField path="topic" type="&str" required>
+  The name of the topic or queue to process
+</ParamField>
+
+<ParamField path="concurrency" type="Option<usize>" required>
+  Number of concurrent message handlers. If `None`, processes messages sequentially.
+</ParamField>
+
+<ParamField path="consume_options" type="Option<ConsumeOptions>" required>
+  Optional consumption configuration
+</ParamField>
+
+<ParamField path="handler" type="F" required>
+  Async closure that processes each message. Must return `Result<(), BroccoliError>`. Returning `Ok(())` acknowledges the message; returning an error rejects it (unless `handler_ack(false)` is set).
+</ParamField>
+
+```rust
+pub async fn process_messages<T, F, Fut>(
+    &self,
+    topic: &str,
+    concurrency: Option<usize>,
+    consume_options: Option<ConsumeOptions>,
+    handler: F,
+) -> Result<(), BroccoliError>
+where
+    T: serde::de::DeserializeOwned + Send + Clone + serde::Serialize + 'static,
+    F: Fn(BrokerMessage<T>) -> Fut + Send + Sync + Clone + 'static,
+    Fut: Future<Output = Result<(), BroccoliError>> + Send + 'static,
+```
+
+```rust
+#[derive(Serialize, Deserialize, Clone)]
+struct Task {
+    id: String,
+    action: String,
+}
+
+queue.process_messages(
+    "tasks",
+    Some(3),  // 3 concurrent workers
+    None,
+    |msg: BrokerMessage<Task>| async move {
+        println!("Processing task: {}", msg.payload.action);
+        // Perform work...
+        Ok(())
+    },
+).await?;
+```
+
+## BroccoliQueue::process_messages_with_handlers
+
+Spawns an async message processor with separate success and error handlers. Provides fine-grained control over post-processing behavior.
+
+<Note>
+  Type `T` must implement `Clone + Serialize + DeserializeOwned + Send + 'static`.
+</Note>
+
+<ParamField path="topic" type="&str" required>
+  The name of the topic or queue to process
+</ParamField>
+
+<ParamField path="concurrency" type="Option<usize>" required>
+  Number of concurrent message handlers. If `None`, processes sequentially.
+</ParamField>
+
+<ParamField path="consume_options" type="Option<ConsumeOptions>" required>
+  Optional consumption configuration
+</ParamField>
+
+<ParamField path="message_handler" type="F" required>
+  Async closure to process the message. Should return `Result<R, BroccoliError>`.
+</ParamField>
+
+<ParamField path="on_success" type="S" required>
+  Async closure called when `message_handler` succeeds. Receives the message and the handler's result.
+</ParamField>
+
+<ParamField path="on_error" type="E" required>
+  Async closure called when `message_handler` fails. Receives the message and the error.
+</ParamField>
+
+```rust
+pub async fn process_messages_with_handlers<T, F, MessageFut, SuccessFut, ErrorFut, S, E, R>(
+    &self,
+    topic: &str,
+    concurrency: Option<usize>,
+    consume_options: Option<ConsumeOptions>,
+    message_handler: F,
+    on_success: S,
+    on_error: E,
+) -> Result<(), BroccoliError>
+where
+    T: serde::de::DeserializeOwned + Send + Clone + serde::Serialize + 'static,
+    F: Fn(BrokerMessage<T>) -> MessageFut + Send + Sync + Clone + 'static,
+    MessageFut: Future<Output = Result<R, BroccoliError>> + Send + 'static,
+    R: Send + Clone + 'static,
+    S: Fn(BrokerMessage<T>, R) -> SuccessFut + Send + Sync + Clone + 'static,
+    SuccessFut: Future<Output = Result<(), BroccoliError>> + Send + 'static,
+    E: Fn(BrokerMessage<T>, BroccoliError) -> ErrorFut + Send + Sync + Clone + 'static,
+    ErrorFut: Future<Output = Result<(), BroccoliError>> + Send + 'static,
+```
+
+```rust
+queue.process_messages_with_handlers(
+    "tasks",
+    Some(3),
+    None,
+    // Message handler
+    |msg: BrokerMessage<Task>| async move {
+        println!("Processing: {}", msg.payload.action);
+        Ok(42)  // Return some result
+    },
+    // Success handler
+    |msg: BrokerMessage<Task>, result: i32| async move {
+        println!("Task {} completed with result: {}", msg.task_id, result);
+        Ok(())
+    },
+    // Error handler
+    |msg: BrokerMessage<Task>, err: BroccoliError| async move {
+        eprintln!("Task {} failed: {:?}", msg.task_id, err);
+        // Log to external service, notify user, etc.
+        Ok(())
+    },
+).await?;
+```
+
+## BroccoliQueue::queue_status
+
+Retrieves detailed status information about a queue.
+
+<Note>
+  This method requires the `management` feature flag.
+</Note>
+
+<ParamField path="queue_name" type="String" required>
+  The name of the queue
+</ParamField>
+
+<ParamField path="disambiguator" type="Option<String>" required>
+  Optional disambiguator for fairness sub-queues
+</ParamField>
+
+```rust
+#[cfg(feature = "management")]
+pub async fn queue_status(
+    &self,
+    queue_name: String,
+    disambiguator: Option<String>,
+) -> Result<QueueStatus, BroccoliError>
+```
+
+```rust
+#[cfg(feature = "management")]
+{
+    let status = queue.queue_status("jobs".to_string(), None).await?;
+    println!("Queue status: {:?}", status);
+}
+```

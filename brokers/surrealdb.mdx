@@ -1,0 +1,458 @@
+---
+title: "SurrealDB Broker: Embedded Queue for Broccoli"
+sidebarTitle: "SurrealDB"
+description: "Run Broccoli with SurrealDB for an embedded or remote queue with no external broker required — ideal for development, testing, and lightweight deployments."
+---
+
+## Overview
+
+SurrealDB is a modern, multi-model database that can serve as Broccoli's message queue backend. It's particularly valuable for:
+- **Development and testing** — in-memory mode requires no infrastructure
+- **Embedded deployments** — run everything in a single process
+- **Single-node deployments** — lightweight, low-latency queues
+- **Prototyping** — iterate quickly without managing Redis or RabbitMQ
+- **Integration tests** — isolated, reproducible test environments
+
+SurrealDB offers a unique **hybrid approach**: you can use `mem://` for rapid development and switch to `ws://` for networked deployments with zero code changes.
+
+## Setup
+
+### Installation
+
+Add the SurrealDB feature to your `Cargo.toml`:
+
+```toml
+[dependencies]
+broccoli_queue = { version = "0.4.6", features = ["surrealdb"] }
+```
+
+### Connection URLs
+
+Broccoli supports two SurrealDB connection modes:
+
+#### In-Memory (Recommended for Development)
+
+```
+mem://
+```
+
+- **No persistence:** Data is lost when the process exits
+- **No network latency:** All operations are local
+- **Perfect for:** Development, testing, CI/CD pipelines
+- **Performance:** Fastest option, no I/O overhead
+
+#### Remote Over WebSocket
+
+```
+ws://localhost:8000
+ws://user:password@surrealdb.example.com:8000
+```
+
+- **Persistent:** Data is stored on the SurrealDB server
+- **Network:** Requires SurrealDB server to be running
+- **Perfect for:** Staging, production, multiple instances
+
+## Quick Start
+
+### In-Memory Queue (Most Common for Development)
+
+The simplest way to start using Broccoli with SurrealDB:
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize)]
+struct MyTask {
+    id: String,
+    data: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Create an in-memory queue (no setup required!)
+    let queue = BroccoliQueue::builder("mem://")
+        .build()
+        .await?;
+
+    // Publish a message
+    let task = MyTask {
+        id: "task-1".to_string(),
+        data: "process this".to_string(),
+    };
+    queue.publish("my_queue", None, &task, None).await?;
+
+    // Consume the message
+    let message = queue.consume::<MyTask>("my_queue", None).await?;
+    println!("Received: {:?}", message);
+
+    // Acknowledge
+    queue.acknowledge("my_queue", message).await?;
+
+    Ok(())
+}
+```
+
+No configuration, no infrastructure, no background services — just works!
+
+### Using an Existing SurrealDB Connection
+
+If you already have a SurrealDB connection, pass it directly:
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+use surrealdb::engine::any::connect;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Create or reuse a SurrealDB connection
+    let db = connect("mem://").await?;
+    db.use_ns("myapp").await?;
+    db.use_db("queue").await?;
+
+    // Pass the existing connection to Broccoli
+    let queue = BroccoliQueue::builder_with(db)
+        .build()
+        .await?;
+
+    // Use the queue normally
+    // ...
+
+    Ok(())
+}
+```
+
+This pattern allows you to share a SurrealDB connection between Broccoli and other parts of your application.
+
+## Starting a SurrealDB Server
+
+### In-Memory Server
+
+```bash
+surreal start --bind 0.0.0.0:8000 memory
+```
+
+Access the database at `ws://localhost:8000`
+
+### Disk-Backed Server
+
+```bash
+surreal start --bind 0.0.0.0:8000 file://data.db
+```
+
+Data persists in `data.db` file between restarts.
+
+### Docker
+
+```bash
+docker run -d \
+  --name surrealdb \
+  -p 8000:8000 \
+  surrealdb/surrealdb:latest \
+  start --bind 0.0.0.0:8000 memory
+```
+
+## Basic Usage
+
+### Publishing Messages
+
+```rust
+use broccoli_queue::queue::PublishOptions;
+use std::time::Duration;
+
+// Simple publish
+queue.publish("tasks", None, &task, None).await?;
+
+// With priority
+let options = PublishOptions {
+    priority: Some(1),  // 1-5, where 1 is highest
+    ..Default::default()
+};
+queue.publish("tasks", None, &task, Some(options)).await?;
+
+// With delay
+let options = PublishOptions {
+    delay: Some(Duration::from_secs(300)),
+    ..Default::default()
+};
+queue.publish("tasks", None, &task, Some(options)).await?;
+```
+
+### Consuming Messages
+
+```rust
+use broccoli_queue::queue::ConsumeOptions;
+
+// Basic consume (blocking)
+let message = queue.consume::<MyTask>("tasks", None).await?;
+
+// Try consume (non-blocking)
+if let Some(message) = queue.try_consume::<MyTask>("tasks", None).await? {
+    println!("Got message: {:?}", message);
+}
+
+// With auto-acknowledge
+let options = ConsumeOptions {
+    auto_ack: Some(true),
+    ..Default::default()
+};
+let message = queue.consume::<MyTask>("tasks", Some(options)).await?;
+```
+
+### Message Processing Loop
+
+```rust
+use std::time::Duration;
+
+loop {
+    match queue.try_consume::<MyTask>("tasks", None).await {
+        Ok(Some(message)) => {
+            println!("Processing: {:?}", message);
+            
+            if process_task(&message.payload).await {
+                queue.acknowledge("tasks", message).await?;
+            } else {
+                queue.reject("tasks", message).await?;
+            }
+        }
+        Ok(None) => {
+            // No messages available, sleep briefly
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            break;
+        }
+    }
+}
+```
+
+## Concurrency and Non-Idempotent Operations
+
+<Note>
+Under high concurrency, SurrealDB may return `BrokerNonIdempotentRetriableOp` errors. This is **expected and handled automatically** by Broccoli's `process_messages` loop, which retries with exponential backoff.
+</Note>
+
+This occurs when multiple consumers attempt to consume from the same queue simultaneously. SurrealDB's optimistic locking model ensures consistency:
+
+1. Consumer A and B both attempt to consume
+2. Consumer A succeeds, takes the message
+3. Consumer B gets `BrokerNonIdempotentRetriableOp`
+4. Consumer B's retry loop automatically backs off and tries again
+5. Eventually, Consumer B gets a different message
+
+This is a feature, not a bug — it prevents message duplication and ensures exactly-once processing.
+
+## Queue Structure
+
+Broccoli's SurrealDB implementation uses a sophisticated table structure:
+
+### Tables Created Per Queue
+
+- **`{queue_name}___queue`:** Time-series queue (priority, timestamp-indexed)
+- **`{queue_name}___message`:** Message payloads
+- **`{queue_name}___processing`:** Messages currently being processed
+- **`{queue_name}___index`:** Fast lookup from task_id to queue entry
+- **`{queue_name}___failed`:** Failed messages for inspection
+
+### Example Query Structure
+
+```surql
+-- Main queue entries (time-series)
+SELECT * FROM type::thing('tasks___queue', [1, <datetime>'2024-01-01T12:00:00Z', <uuid>'abc123'])
+
+-- Message payloads
+SELECT * FROM tasks:u'abc123'
+
+-- Processing entries
+SELECT * FROM tasks___processing:u'abc123'
+```
+
+## Limitations
+
+### No Connection Pooling
+
+<Note>
+Unlike Redis and RabbitMQ, SurrealDB broker does not implement connection pooling. The `pool_connections()` configuration option is ignored.
+</Note>
+
+Each operation uses the single shared connection. For high-throughput scenarios, consider Redis or RabbitMQ instead.
+
+### No Fairness Queuing
+
+<Note>
+Fairness queuing is **not supported** by the SurrealDB broker. Messages are processed in priority/timestamp order regardless of source.
+</Note>
+
+### Limited Management Features
+
+<Note>
+The `queue_status()` and `size()` methods are not fully implemented for SurrealDB and may return `NotImplemented`. Use direct SurrealDB queries for introspection if needed.
+</Note>
+
+### No TTL Support
+
+Message TTL is not implemented for SurrealDB. Messages persist indefinitely unless manually deleted or moved to the failed queue.
+
+## When to Use SurrealDB
+
+### ✅ Good Choices
+
+- **Local development:** Spin up in milliseconds, no infrastructure
+- **Integration tests:** Isolated, reproducible test environments
+- **CI/CD pipelines:** No external services to manage
+- **Embedded applications:** Single-process deployments
+- **Prototyping:** Rapid iteration without deployment complexity
+- **Low-throughput single-node:** Lightweight, straightforward
+
+### ❌ Consider Alternatives
+
+- **High-throughput:** Use Redis for better performance
+- **Distributed systems:** Use Redis or RabbitMQ for clustering
+- **Enterprise requirements:** RabbitMQ has more mature operations
+- **High concurrency:** Redis handles concurrent consumers better
+- **Fairness queuing:** Only Redis supports this feature
+
+## Complete Example
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, PublishOptions, ConsumeOptions};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Report {
+    id: String,
+    name: String,
+    format: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Create in-memory queue for testing
+    let queue = BroccoliQueue::builder("mem://")
+        .build()
+        .await?;
+
+    // Publisher task
+    let queue_clone = queue.clone();
+    let publisher = tokio::spawn(async move {
+        for i in 0..5 {
+            let report = Report {
+                id: format!("report-{}", i),
+                name: format!("Weekly Report {}", i),
+                format: "pdf".to_string(),
+            };
+
+            let options = PublishOptions {
+                priority: Some(if i % 2 == 0 { 1 } else { 5 }),
+                ..Default::default()
+            };
+
+            queue_clone
+                .publish("reports", None, &report, Some(options))
+                .await
+                .expect("Failed to publish");
+
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+
+    // Consumer task
+    let queue_clone = queue.clone();
+    let consumer = tokio::spawn(async move {
+        let mut count = 0;
+        loop {
+            match queue_clone
+                .try_consume::<Report>("reports", None)
+                .await
+            {
+                Ok(Some(message)) => {
+                    println!("Processing: {:?}", message.payload);
+                    queue_clone
+                        .acknowledge("reports", message)
+                        .await
+                        .expect("Failed to acknowledge");
+                    count += 1;
+                    if count >= 5 {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    break;
+                }
+            }
+        }
+    });
+
+    // Wait for both tasks
+    let _ = tokio::join!(publisher, consumer);
+    println!("Done!");
+
+    Ok(())
+}
+```
+
+<Tip>
+For development and testing, always use `mem://` — it's the fastest, simplest option. Switch to `ws://` only when you need persistence or networked access.
+</Tip>
+
+## Troubleshooting
+
+### Connection Issues with ws://
+
+If you get "Failed to connect to SurrealDB":
+
+1. Verify SurrealDB server is running:
+   ```bash
+   curl http://localhost:8000
+   ```
+
+2. Check the connection URL:
+   ```rust
+   // Must include port
+   "ws://localhost:8000"  // ✅ Correct
+   "ws://localhost"       // ❌ Missing port
+   ```
+
+3. Verify credentials:
+   ```bash
+   surreal sql -e "ws://user:password@localhost:8000" -u myuser -p mypassword
+   ```
+
+### High Concurrency Issues
+
+If you see many `BrokerNonIdempotentRetriableOp` errors:
+
+1. This is expected under concurrent load — retries are automatic
+2. Consider reducing concurrent consumers for this queue
+3. Use `ConsumeOptions` with `consume_wait` for backoff:
+   ```rust
+   let options = ConsumeOptions {
+       consume_wait: Some(Duration::from_millis(100)),
+       ..Default::default()
+   };
+   ```
+
+### Memory Growth in mem://
+
+If in-memory queue grows over time:
+
+1. Ensure messages are being consumed and acknowledged
+2. Check for stuck messages in `{queue_name}___processing`
+3. Monitor queue size periodically
+4. Clean up old failed messages manually if needed
+
+### Performance in Production
+
+For production deployments:
+
+1. Use disk-backed SurrealDB: `file://data.db`
+2. Consider Redis for higher throughput needs
+3. Monitor SurrealDB server resources
+4. Implement backpressure to prevent queue overflow
+5. Set up alerting for failed queue buildup

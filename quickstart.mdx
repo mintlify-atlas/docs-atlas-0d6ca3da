@@ -1,47 +1,137 @@
 ---
-title: "Quickstart"
-description: "Begin with a guide on the fastest path to a successful outcome"
+title: "Get Started with Broccoli Queue in Minutes"
+sidebarTitle: "Quickstart"
+description: "Learn how to install Broccoli, connect to Redis, publish a typed message, and consume it with a worker handler in under five minutes."
 ---
 
-Describe how someone begins using your product. What is the first thing they need to do? Are there any prerequisites?
-
-A quickstart should take someone from zero to using your product. They'll get a quick win and a sense of what they can accomplish.
-
-## Prerequisites
-
-Before you begin, you must have:
-
-- Requirement one (for example, Node.js 18+, a free account, an API key)
-- Requirement two (for example, a compatible device, a compatible browser, a compatible operating system)
-
-## Get started
+Get started with Broccoli in just a few steps. You'll create a publisher that sends typed messages and a consumer that processes them, all with full type safety and async/await.
 
 <Steps>
-  <Step title="Install">
-    Describe how to install your product or sign up.
+  <Step title="Add the dependency">
+    Add Broccoli to your `Cargo.toml` with the Redis backend:
 
-    ```bash
-    npm install your-package
+    ```toml
+    [dependencies]
+    broccoli_queue = { version = "0.4.6", features = ["redis"] }
+    serde = { version = "1.0", features = ["derive"] }
+    tokio = { version = "1.42", features = ["full"] }
     ```
   </Step>
-  <Step title="Configure">
-    Describe any setup or configuration needed before first use.
+
+  <Step title="Start Redis">
+    Make sure you have Redis running. The quickest way is with Docker:
 
     ```bash
-    your-cli init
+    docker run -d -p 6379:6379 redis:latest
     ```
+
+    This starts Redis on the default port `6379`.
   </Step>
-  <Step title="Run it">
-    Show the first thing a user does to see it working.
 
-    ```bash
-    your-cli start
+  <Step title="Define your message type">
+    Create a struct for your message payload with serde support:
+
+    ```rust
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct JobPayload {
+        id: String,
+        task_name: String,
+        created_at: chrono::DateTime<chrono::Utc>,
+    }
     ```
+
+    Any type that implements `Serialize` and `Deserialize` can be used as a message.
+  </Step>
+
+  <Step title="Publish a message">
+    Create a publisher that sends messages to a queue:
+
+    ```rust
+    use broccoli_queue::queue::BroccoliQueue;
+    use broccoli_queue::error::BroccoliError;
+
+    #[tokio::main]
+    async fn main() -> Result<(), BroccoliError> {
+        // Initialize the queue
+        let queue = BroccoliQueue::builder("redis://localhost:6379")
+            .pool_connections(5)
+            .failed_message_retry_strategy(Default::default())
+            .build()
+            .await?;
+
+        // Create a message
+        let payload = JobPayload {
+            id: "job-1".to_string(),
+            task_name: "process_data".to_string(),
+            created_at: chrono::Utc::now(),
+        };
+
+        // Publish the message
+        queue.publish("jobs", None, &payload, None).await?;
+        println!("Message published!");
+
+        Ok(())
+    }
+    ```
+
+    The `publish` method returns immediately; the message is stored in Redis.
+  </Step>
+
+  <Step title="Consume messages">
+    Create a consumer that processes messages with a handler function:
+
+    ```rust
+    use broccoli_queue::queue::BroccoliQueue;
+    use broccoli_queue::brokers::broker::BrokerMessage;
+
+    #[tokio::main]
+    async fn main() -> Result<(), Box<dyn std::error::Error>> {
+        // Initialize the queue
+        let queue = BroccoliQueue::builder("redis://localhost:6379")
+            .pool_connections(5)
+            .failed_message_retry_strategy(Default::default())
+            .build()
+            .await?;
+
+        // Process messages with a handler
+        queue
+            .process_messages("jobs", Some(4), None, |msg: BrokerMessage<JobPayload>| async move {
+                println!("Processing job: {}", msg.payload.id);
+                // Do your work here
+                Ok(())
+            })
+            .await?;
+
+        Ok(())
+    }
+    ```
+
+    - `"jobs"` is the queue name (must match the publisher)
+    - `Some(4)` means 4 concurrent workers
+    - The handler closure is called for each message
+    - Return `Ok(())` on success; `Err()` to reject and retry
   </Step>
 </Steps>
 
 <Tip>
-  Give people a way to get help. This could be a link to a support page, a chat with a customer support agent, or a forum for your product.
+  Enable debug logging to see what's happening under the hood. Run your application with:
 
-  Example: Need help? Reach out to us at [support@yourcompany.com](mailto:support@yourcompany.com).
+  ```bash
+  RUST_LOG=debug cargo run
+  ```
+
+  This shows connection events, message consumption, retries, and more.
 </Tip>
+
+## What's Next?
+
+<CardGroup cols={2}>
+  <Card title="Publishing Messages" href="/guides/publishing-messages" icon="paper-plane">
+    Learn advanced publishing patterns: batching, scheduling, priorities, and more.
+  </Card>
+  <Card title="Consuming Messages" href="/guides/consuming-messages" icon="inbox">
+    Master consumer patterns: concurrency, error handling, acknowledgment strategies, and fairness queuing.
+  </Card>
+</CardGroup>

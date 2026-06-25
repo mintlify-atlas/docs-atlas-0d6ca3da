@@ -1,0 +1,219 @@
+---
+title: "Publishing Messages to Broccoli Queues"
+sidebarTitle: "Publishing"
+description: "Publish single or batch messages to Broccoli queues with optional TTL, priority, delay, and scheduled delivery using PublishOptions."
+---
+
+Broccoli makes it easy to publish messages to your message queue. You can publish individual messages or large batches with just a few lines of code, and customize behavior with options like TTL, priority, and scheduled delivery.
+
+## Single Message Publishing
+
+Use `queue.publish()` to send a single message to a topic. The message is serialized automatically and the method returns a `BrokerMessage` containing the assigned `task_id`.
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct JobPayload {
+    id: String,
+    task_name: String,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+
+    let job = JobPayload {
+        id: "job-123".to_string(),
+        task_name: "process_data".to_string(),
+        created_at: chrono::Utc::now(),
+    };
+
+    // Publish a single message
+    let published = queue.publish(
+        "jobs",           // topic
+        None,             // disambiguator (for fairness, optional)
+        &job,             // message payload
+        None,             // PublishOptions (optional)
+    ).await?;
+
+    println!("Published message with task_id: {}", published.task_id);
+    Ok(())
+}
+```
+
+The method signature is:
+```rust
+pub async fn publish<T: Clone + serde::Serialize + serde::de::DeserializeOwned>(
+    &self,
+    topic: &str,
+    disambiguator: Option<String>,
+    message: &T,
+    options: Option<PublishOptions>,
+) -> Result<BrokerMessage<T>, BroccoliError>
+```
+
+## Batch Publishing
+
+For better performance when publishing multiple messages, use `queue.publish_batch()` to send them all at once:
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct JobPayload {
+    id: String,
+    task_name: String,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+
+    // Create multiple jobs
+    let jobs = vec![
+        JobPayload {
+            id: "job-1".to_string(),
+            task_name: "process_data".to_string(),
+            created_at: chrono::Utc::now(),
+        },
+        JobPayload {
+            id: "job-2".to_string(),
+            task_name: "generate_report".to_string(),
+            created_at: chrono::Utc::now(),
+        },
+        JobPayload {
+            id: "job-3".to_string(),
+            task_name: "send_notification".to_string(),
+            created_at: chrono::Utc::now(),
+        },
+    ];
+
+    // Publish all messages in a batch
+    let published = queue.publish_batch(
+        "jobs",
+        None,
+        jobs,
+        None,
+    ).await?;
+
+    println!("Published {} messages", published.len());
+    Ok(())
+}
+```
+
+Batch publishing is more efficient than individual publishes, especially for high-volume workloads.
+
+## PublishOptions
+
+Customize message behavior with `PublishOptions`. Use the builder pattern to set any combination of these fields:
+
+```rust
+pub struct PublishOptions {
+    /// Time-to-live for the message (Duration)
+    pub ttl: Option<Duration>,
+    /// Message priority level: 1 (highest) to 5 (lowest)
+    pub priority: Option<u8>,
+    /// Delay before the message becomes visible (Duration)
+    pub delay: Option<Duration>,
+    /// Absolute time when the message should be delivered
+    pub scheduled_at: Option<OffsetDateTime>,
+}
+```
+
+### Using PublishOptions Builder
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, PublishOptions};
+use time::Duration;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .enable_scheduling(true)
+        .build()
+        .await?;
+
+    let job = /* your JobPayload */;
+
+    // Build options with TTL, priority, and delay
+    let options = PublishOptions::builder()
+        .ttl(Duration::hours(1))
+        .priority(2)
+        .delay(Duration::seconds(30))
+        .build();
+
+    let published = queue.publish(
+        "jobs",
+        None,
+        &job,
+        Some(options),
+    ).await?;
+
+    Ok(())
+}
+```
+
+### Field Details
+
+**ttl: `Option<Duration>`**
+- Time-to-live for the message
+- After this duration expires, the message will be automatically discarded
+- Useful for time-sensitive jobs that should not be processed if too old
+
+**priority: `Option<u8>`**
+- Priority level from 1 (highest) to 5 (lowest)
+- Messages with higher priority are consumed before lower priority ones
+- **Panics** if a value outside 1-5 is provided
+- Default: 3 (medium priority)
+
+**delay: `Option<Duration>`**
+- Delay before the message becomes visible in the queue
+- The message is stored but won't be available for consumption until the delay elapses
+- Useful for scheduling jobs to run after a specified time interval
+- Requires `.enable_scheduling(true)` on the queue builder
+
+**scheduled_at: `Option<OffsetDateTime>`**
+- Absolute timestamp for when the message should be delivered
+- Only messages whose scheduled time has passed will be available for consumption
+- Requires `.enable_scheduling(true)` on the queue builder
+
+<Warning>
+Message scheduling (both `delay` and `scheduled_at`) requires calling `.enable_scheduling(true)` when building the queue:
+
+```rust
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .enable_scheduling(true)
+    .build()
+    .await?;
+```
+
+Without this, scheduling-related options will be silently ignored.
+</Warning>
+
+## Return Value
+
+Both `publish()` and `publish_batch()` return `BrokerMessage<T>` containing:
+
+```rust
+pub struct BrokerMessage<T> {
+    pub task_id: uuid::Uuid,      // Unique identifier assigned by Broccoli
+    pub payload: T,               // Your message payload
+    pub attempts: u8,             // Number of processing attempts (0 on first publish)
+    pub disambiguator: Option<String>,  // For fairness queuing
+}
+```
+
+Use the returned `task_id` to track or cancel messages later.
+
+<Tip>
+Use priority 1 for urgent jobs that need immediate processing. This ensures they jump the queue and are processed before lower-priority work.
+</Tip>

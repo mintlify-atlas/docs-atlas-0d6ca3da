@@ -1,0 +1,225 @@
+---
+title: "Configuring Retry Strategies for Failed Messages"
+sidebarTitle: "Retry Strategy"
+description: "RetryStrategy controls how Broccoli handles message processing failures — set max attempts, enable or disable retries, and understand dead-letter queue behavior."
+---
+
+## Overview
+
+Message processing can fail for many reasons: network timeouts, service unavailability, invalid data, or bugs. Broccoli's `RetryStrategy` lets you configure how to handle these failures automatically.
+
+A retry strategy determines:
+- Whether failed messages should be retried
+- How many times to attempt processing before giving up
+- Where to move messages when all retries are exhausted
+
+## RetryStrategy Structure
+
+The `RetryStrategy` struct holds two key settings:
+
+```rust
+pub struct RetryStrategy {
+    /// Whether failed messages should be retried
+    pub retry_failed: bool,
+    
+    /// Maximum number of retry attempts, if None defaults to 3
+    pub attempts: Option<u8>,
+}
+```
+
+### Fields
+
+- **`retry_failed: bool`** — If `true`, failed messages are re-enqueued for retry. If `false`, they go directly to the dead-letter queue.
+- **`attempts: Option<u8>`** — The maximum number of times to attempt processing. `None` defaults to 3 attempts.
+
+## Default Behavior
+
+The default retry strategy retries messages up to 3 times with retries enabled:
+
+```rust
+impl Default for RetryStrategy {
+    fn default() -> Self {
+        Self {
+            retry_failed: true,
+            attempts: Some(3),
+        }
+    }
+}
+
+// Create with defaults
+let strategy = RetryStrategy::default();
+// or
+let strategy = RetryStrategy::new();
+```
+
+This covers most use cases and provides a good balance between reliability and avoiding infinite retry loops.
+
+## Builder Methods
+
+`RetryStrategy` uses a builder pattern for configuration:
+
+- **`new()`** — Creates a new strategy with defaults (3 attempts, retry enabled)
+- **`with_attempts(n: u8)`** — Sets the maximum number of attempts
+- **`retry_failed(bool)`** — Enables or disables message retrying
+
+## Example: Configuring a BroccoliQueue with Retry Strategy
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, RetryStrategy};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .failed_message_retry_strategy(
+            RetryStrategy::new()
+                .with_attempts(5)
+                .retry_failed(true)
+        )
+        .pool_connections(10)
+        .build()
+        .await?;
+
+    // Messages can now be retried up to 5 times
+    Ok(())
+}
+```
+
+## What Happens on Failure
+
+When a message handler returns an error, Broccoli calls `queue.reject(topic, message)`.
+
+Here's the flow:
+
+1. **Handler returns `Err(BroccoliError)`**
+
+2. **Check attempts**
+   ```
+   if message.attempts < retry_strategy.attempts {
+       // Message gets re-enqueued with attempts incremented
+       // It will be consumed again later
+   } else {
+       // Retry limit reached
+       // Message is moved to dead-letter queue: {topic}_failed
+   }
+   ```
+
+3. **With 3 attempts (default)**
+   - Attempt 1 fails → `attempts = 1`, re-enqueued
+   - Attempt 2 fails → `attempts = 2`, re-enqueued
+   - Attempt 3 fails → `attempts = 3`, moved to `{topic}_failed`
+
+### Example: Message Lifecycle with 3 Attempts
+
+```
+Published: attempts = 0
+  ↓
+Consumed → Handler fails → Rejected: attempts = 1 → Re-enqueued
+  ↓
+Consumed → Handler fails → Rejected: attempts = 2 → Re-enqueued
+  ↓
+Consumed → Handler fails → Rejected: attempts = 3 → Dead-letter queue
+```
+
+## Disabling Retries
+
+Set `retry_failed(false)` to skip retries entirely:
+
+```rust
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(
+        RetryStrategy::new()
+            .retry_failed(false)  // No retries
+    )
+    .build()
+    .await?;
+```
+
+With retries disabled, **any** handler failure immediately moves the message to the dead-letter queue.
+
+<Warning>
+Disabling retries means **no recovery from transient errors** (e.g., temporary network outages). Use this only if:
+- Your handler is deterministic and won't fail on transient issues
+- You have external recovery mechanisms
+- You prefer to handle failures manually
+
+For most applications, keeping retries enabled is recommended.
+</Warning>
+
+## Accessing Dead-Letter Messages
+
+Failed messages are stored in a queue named `{topic}_failed`. For example, if your topic is `orders`, failed messages go to `orders_failed`.
+
+You can consume and inspect these messages:
+
+```rust
+// Inspect failed messages
+let failed_message = queue.consume("orders_failed", None).await?;
+println!("Failed message: {:?}", failed_message);
+
+// You can manually reprocess or log them
+```
+
+<Tip>
+Set up a separate consumer for dead-letter queues to:
+- Log failures for debugging
+- Alert ops teams
+- Manually retry or reprocess messages
+- Gather metrics on failure patterns
+</Tip>
+
+## Retry Best Practices
+
+### Number of Attempts
+
+- **Typical workloads**: 3-5 attempts
+  - Handles most transient errors (network blips, brief service downtime)
+  - Reasonable retry window (seconds to minutes depending on backoff)
+
+- **Critical operations**: 5-10 attempts
+  - For operations that must succeed eventually
+  - Pair with exponential backoff (implement in your handler)
+
+- **Idempotent-only operations**: 1-2 attempts
+  - If your handler is not idempotent, minimize retries to avoid side effects
+
+### Example: Custom Retry with Backoff
+
+```rust
+use std::time::Duration;
+
+async fn process_with_backoff(
+    queue: &BroccoliQueue,
+    topic: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    loop {
+        let message = queue.consume(topic, None).await?;
+        
+        match handle_message(&message).await {
+            Ok(()) => {
+                queue.acknowledge(topic, message).await?;
+            }
+            Err(e) => {
+                if message.attempts < 3 {
+                    // Exponential backoff: 2^attempts seconds
+                    let backoff = Duration::from_secs(2_u64.pow(message.attempts as u32));
+                    eprintln!("Handler failed (attempt {}), retrying in {:?}", 
+                        message.attempts + 1, backoff);
+                    tokio::time::sleep(backoff).await;
+                }
+                queue.reject(topic, message).await?;
+            }
+        }
+    }
+    Ok(())
+}
+```
+
+<Tip>
+While Broccoli handles the retry count, you can implement custom backoff strategies (exponential, jittered, etc.) in your handler before rejecting a message.
+</Tip>
+
+## See Also
+
+- [Queue](/concepts/queue) — Using `BroccoliQueue` to publish and consume
+- [Messages](/concepts/messages) — Message structure and the `attempts` field
+- [Brokers](/concepts/brokers) — Understanding broker backends

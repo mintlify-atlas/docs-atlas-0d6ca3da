@@ -1,0 +1,300 @@
+---
+title: "Fair Message Distribution with Disambiguator Queues"
+sidebarTitle: "Fairness Queuing"
+description: "Use Broccoli's fairness queuing to prevent producer starvation — disambiguators split messages into per-tenant sub-queues consumed in round-robin order."
+---
+
+Fairness queuing prevents **producer starvation** in multi-tenant systems. Instead of a single FIFO queue where one high-volume tenant can block others, fairness queuing creates per-tenant sub-queues and consumes them in round-robin order, ensuring all tenants get processing time.
+
+## The Problem: Producer Starvation
+
+Without fairness queuing, a single high-volume producer can monopolize the queue:
+
+```
+Main Queue: [Tenant-A-1, Tenant-A-2, Tenant-A-3, ... Tenant-A-1000, Tenant-B-1]
+```
+
+Tenant-B's message won't be processed until all 1000 of Tenant-A's messages are done. Fairness queuing solves this.
+
+## How Fairness Works
+
+Each unique **disambiguator** gets its own sub-queue. Consumers pick from each sub-queue in round-robin order:
+
+```
+Tenant-A Queue: [msg-1, msg-2, msg-3, ...]
+Tenant-B Queue: [msg-1, msg-2, ...]
+Tenant-C Queue: [msg-1, ...]
+
+Consumer: read from A → read from B → read from C → read from A → ...
+```
+
+This ensures every tenant's messages are processed fairly, regardless of volume.
+
+## Publishing with Disambiguator
+
+Specify a `disambiguator` when publishing to assign messages to a sub-queue:
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct JobPayload {
+    id: String,
+    task_name: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+
+    let job = JobPayload {
+        id: "task-1".to_string(),
+        task_name: "process_order".to_string(),
+    };
+
+    // Publish for tenant-a
+    queue.publish(
+        "jobs",
+        Some("tenant-a".to_string()),
+        &job,
+        None,
+    ).await?;
+
+    // Publish for tenant-b
+    queue.publish(
+        "jobs",
+        Some("tenant-b".to_string()),
+        &job,
+        None,
+    ).await?;
+
+    Ok(())
+}
+```
+
+## Consuming with Fairness
+
+Enable fairness when consuming to read from sub-queues in round-robin order:
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, ConsumeOptions};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct JobPayload {
+    id: String,
+    task_name: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+
+    // Enable fairness
+    let options = ConsumeOptions::builder()
+        .fairness(true)
+        .build();
+
+    queue.process_messages(
+        "jobs",
+        Some(4),
+        Some(options),
+        |msg| async move {
+            println!(
+                "Processing for tenant {:?}: {}",
+                msg.disambiguator,
+                msg.payload.id
+            );
+            Ok(())
+        },
+    ).await?;
+
+    Ok(())
+}
+```
+
+The consumer will rotate through `tenant-a`, `tenant-b`, `tenant-c`, etc., ensuring fair processing.
+
+## Publisher and Consumer Example
+
+<CodeGroup>
+```rust
+// Publisher side
+use broccoli_queue::queue::BroccoliQueue;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Order {
+    order_id: String,
+    amount: f64,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+
+    // Publish orders for multiple customers
+    for customer_id in &["cust-1", "cust-2", "cust-3"] {
+        for i in 1..=3 {
+            let order = Order {
+                order_id: format!("order-{}-{}", customer_id, i),
+                amount: 100.0 + i as f64,
+            };
+
+            queue.publish(
+                "orders",
+                Some(customer_id.to_string()),
+                &order,
+                None,
+            ).await?;
+        }
+    }
+
+    println!("Published orders for 3 customers");
+    Ok(())
+}
+```
+
+```rust
+// Consumer side
+use broccoli_queue::queue::{BroccoliQueue, ConsumeOptions};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Order {
+    order_id: String,
+    amount: f64,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+
+    // Consume with fairness enabled
+    let options = ConsumeOptions::builder()
+        .fairness(true)
+        .build();
+
+    queue.process_messages(
+        "orders",
+        Some(2),
+        Some(options),
+        |msg| async move {
+            println!(
+                "Processing order {} for customer {:?}",
+                msg.payload.order_id,
+                msg.disambiguator
+            );
+            Ok(())
+        },
+    ).await?;
+
+    Ok(())
+}
+```
+</CodeGroup>
+
+Output with fairness:
+```
+Processing order order-cust-1-1 for customer "cust-1"
+Processing order order-cust-2-1 for customer "cust-2"
+Processing order order-cust-1-2 for customer "cust-1"
+Processing order order-cust-3-1 for customer "cust-3"
+Processing order order-cust-2-2 for customer "cust-2"
+...
+```
+
+Notice how messages from different customers are interleaved, ensuring fair processing.
+
+## Queue Naming with Fairness
+
+When fairness is enabled, Broccoli creates sub-queues with specific naming conventions:
+
+- **Main queue:** `{topic}_{disambiguator}_queue`
+- **Processing queue:** `{topic}_{disambiguator}_processing`
+- **Failed queue:** `{topic}_{disambiguator}_failed`
+
+When acknowledging messages from a fairness queue, still use the base topic name:
+
+```rust
+let msg = queue.consume::<Order>("orders", Some(fairness_options)).await?;
+
+// Use "orders", not "orders_cust-1_queue"
+queue.acknowledge("orders", msg).await?;
+```
+
+Broccoli handles the sub-queue routing automatically.
+
+<Note>
+Fairness queuing is **Redis only**. It is not currently supported by RabbitMQ or SurrealDB brokers. If you need fairness with these backends, vote on the issue or open a feature request.
+</Note>
+
+## When to Use Fairness Queuing
+
+Use fairness queuing when:
+- ✅ **Multi-tenant systems** — prevent one tenant from starving others
+- ✅ **Per-user job queues** — ensure all users' jobs get processed fairly
+- ✅ **Workload isolation** — divide processing capacity fairly across groups
+- ✅ **SaaS platforms** — guarantee fair resource allocation for all customers
+
+Don't use fairness when:
+- ❌ All messages are equally important (single queue is simpler)
+- ❌ You need strict priority ordering (fairness rounds all priorities equally)
+- ❌ Your broker doesn't support it (only Redis currently)
+
+## Performance Considerations
+
+- Fairness adds minimal overhead (round-robin queue selection)
+- Each disambiguator creates separate sub-queues (use memory proportionally to unique values)
+- For hundreds of unique disambiguators, performance remains good
+- If you have thousands of unique values per second, consider a separate queue per tenant
+
+## Example: Multi-Tenant SaaS
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, ConsumeOptions};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ReportGenerationJob {
+    report_id: String,
+    filters: Vec<String>,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+
+    // Consumer: process reports fairly for all tenants
+    let options = ConsumeOptions::builder()
+        .fairness(true)
+        .build();
+
+    queue.process_messages(
+        "report_generation",
+        Some(4),
+        Some(options),
+        |msg| async move {
+            let tenant = msg.disambiguator.as_ref().unwrap();
+            println!("Generating report for tenant {}", tenant);
+            // Generate report...
+            Ok(())
+        },
+    ).await?;
+
+    Ok(())
+}
+```
+
+This ensures that even if "enterprise-customer" publishes 1000 reports, "startup-customer" with 10 reports still gets fair processing.

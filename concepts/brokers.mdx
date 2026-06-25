@@ -1,0 +1,223 @@
+---
+title: "Broker Backends: Redis, RabbitMQ, and SurrealDB"
+sidebarTitle: "Brokers"
+description: "Broccoli abstracts broker-specific logic behind the Broker trait. Choose Redis for simplicity, RabbitMQ for enterprise messaging, or SurrealDB for embedded queuing."
+---
+
+## Overview
+
+Broccoli abstracts the differences between message brokers behind the `Broker` trait. This allows you to swap backends without changing application code. Broccoli ships with three battle-tested broker implementations: **Redis**, **RabbitMQ**, and **SurrealDB**.
+
+The choice of broker depends on your deployment model, scale, and operational requirements. All three support the same core operations: publish, consume, acknowledge, reject, and cancel.
+
+## The Broker Trait
+
+The `Broker` trait defines the interface all broker implementations must follow:
+
+```rust
+#[async_trait]
+pub trait Broker: Send + Sync {
+    async fn connect(&mut self, broker_url: &str) -> Result<(), BroccoliError>;
+    
+    async fn publish(
+        &self,
+        queue_name: &str,
+        disambiguator: Option<String>,
+        message: &[InternalBrokerMessage],
+        options: Option<PublishOptions>,
+    ) -> Result<Vec<InternalBrokerMessage>, BroccoliError>;
+
+    async fn try_consume(
+        &self,
+        queue_name: &str,
+        options: Option<ConsumeOptions>,
+    ) -> Result<Option<InternalBrokerMessage>, BroccoliError>;
+
+    async fn try_consume_batch(
+        &self,
+        queue_name: &str,
+        batch_size: usize,
+        options: Option<ConsumeOptions>,
+    ) -> Result<Vec<InternalBrokerMessage>, BroccoliError>;
+
+    async fn consume(
+        &self,
+        queue_name: &str,
+        options: Option<ConsumeOptions>,
+    ) -> Result<InternalBrokerMessage, BroccoliError>;
+
+    async fn acknowledge(
+        &self,
+        queue_name: &str,
+        message: InternalBrokerMessage,
+    ) -> Result<(), BroccoliError>;
+
+    async fn reject(
+        &self,
+        queue_name: &str,
+        message: InternalBrokerMessage,
+    ) -> Result<(), BroccoliError>;
+
+    async fn cancel(
+        &self,
+        queue_name: &str,
+        message_id: String,
+    ) -> Result<(), BroccoliError>;
+
+    async fn size(&self, queue_name: &str) -> Result<HashMap<String, u64>, BroccoliError>;
+}
+```
+
+Every broker backend implements these methods, ensuring consistent semantics across backends.
+
+## URL-Based Broker Selection
+
+Broccoli auto-detects your broker backend from the connection URL prefix. Pass your URL to `BroccoliQueue::builder()`, and Broccoli handles the rest:
+
+<Tabs>
+<Tab title="Redis">
+```
+redis://localhost:6379
+redis://redis-server:6379/0
+redis://username:password@redis-server:6379
+```
+</Tab>
+
+<Tab title="RabbitMQ">
+```
+amqp://localhost:5672
+amqp://guest:guest@rabbitmq-server:5672
+amqp://user:pass@rabbitmq-server:5672/vhost
+```
+</Tab>
+
+<Tab title="SurrealDB">
+```
+ws://localhost:8000
+ws://surrealdb-server:8000
+mem://
+```
+</Tab>
+</Tabs>
+
+## Broker Comparison
+
+| Backend | URL Scheme | Feature Flag | Connection Pool | Scheduling Support |
+|---------|-----------|-------------|-----------------|-------------------|
+| **Redis** | `redis://` | `redis` (default) | bb8 | Yes |
+| **RabbitMQ** | `amqp://` | `rabbitmq` | deadpool-lapin | Yes* |
+| **SurrealDB** | `ws://` or `mem://` | `surrealdb` | None (single connection) | Yes |
+
+*RabbitMQ scheduling support requires the [delayed-exchange plugin](https://www.rabbitmq.com/blog/2015/04/16/scheduling-messages-with-rabbitmq).
+
+<Note type="warning">
+If you want to use message scheduling with RabbitMQ, you **must** install and enable the delayed-exchange plugin on your RabbitMQ server. Without it, scheduled messages will be published immediately.
+</Note>
+
+## Redis Broker
+
+**Best for:** Simple, fast, single-server deployments and development.
+
+Redis is an in-memory data structure store with optional persistence. The Broccoli Redis broker uses Redis Streams and lists for message queuing.
+
+**Advantages:**
+- Simplest to set up
+- Fast and responsive
+- Excellent for development and testing
+- Built-in persistence options
+- Supports fairness queues
+
+**When to use:**
+- Development and testing environments
+- Small to medium-scale applications
+- Single-region deployments
+- When you already have Redis infrastructure
+
+**Example:**
+```rust
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .pool_connections(10)
+    .build()
+    .await?;
+```
+
+## RabbitMQ Broker
+
+**Best for:** Enterprise messaging, multi-region deployments, and strict message delivery guarantees.
+
+RabbitMQ is a robust, feature-rich message broker with support for complex routing and acknowledgment patterns.
+
+**Advantages:**
+- Enterprise-grade reliability
+- Advanced routing and filtering
+- Durable message guarantees
+- Cluster-ready
+- Dead-letter exchanges for failed messages
+- Scheduling support (with plugin)
+
+**When to use:**
+- Enterprise deployments
+- Complex routing requirements
+- High-reliability requirements
+- Multi-region or failover scenarios
+
+**Example:**
+```rust
+let queue = BroccoliQueue::builder("amqp://guest:guest@rabbitmq-server:5672")
+    .pool_connections(20)
+    .enable_scheduling(true)  // Requires delayed-exchange plugin
+    .build()
+    .await?;
+```
+
+<Note type="warning">
+Message scheduling with RabbitMQ requires the delayed-exchange plugin. If `enable_scheduling(true)` is set but the plugin is not installed, scheduled messages will be published immediately without error.
+</Note>
+
+## SurrealDB Broker
+
+**Best for:** Embedded deployments, serverless environments, and applications that need queuing without external dependencies.
+
+SurrealDB is a multi-model database that supports document storage, relations, and graph queries. The Broccoli SurrealDB broker uses tables for message queuing.
+
+**Advantages:**
+- Embedded option (`mem://`) requires no external service
+- Multi-model database (documents, relations, graphs)
+- Serverless-friendly
+- No connection pooling overhead
+- Scheduling support
+
+**When to use:**
+- Embedded/serverless applications
+- Edge deployments
+- Applications bundled with a database
+- Scenarios where external services aren't available
+
+**Example:**
+```rust
+// WebSocket connection
+let queue = BroccoliQueue::builder("ws://surrealdb-server:8000")
+    .build()
+    .await?;
+
+// In-memory (no persistence)
+let queue = BroccoliQueue::builder("mem://")
+    .build()
+    .await?;
+```
+
+## Choosing a Broker
+
+Choose based on your needs:
+
+- **Development/Small projects** → Redis
+- **Enterprise/High-reliability** → RabbitMQ
+- **Embedded/Serverless** → SurrealDB
+
+All three offer the same Broccoli API, so switching later is straightforward.
+
+## See Also
+
+- [Queue](/concepts/queue) — Using `BroccoliQueue` to publish and consume messages
+- [Messages](/concepts/messages) — Message structure and lifecycle
+- [Retry Strategy](/concepts/retry-strategy) — Configuring message retry behavior

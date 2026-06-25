@@ -1,0 +1,183 @@
+---
+title: "Message Types and Lifecycle in Broccoli"
+sidebarTitle: "Messages"
+description: "Learn how BrokerMessage wraps your payload with task_id, attempts, and disambiguator metadata, and how messages flow from publish to acknowledge or reject."
+---
+
+## Overview
+
+In Broccoli, every message you publish or consume is wrapped in metadata that tracks its identity, processing attempts, and fairness information. This structure enables reliable, retryable message processing with clear semantics for success and failure.
+
+## BrokerMessage\<T\> Structure
+
+`BrokerMessage<T>` is the public-facing message type you work with throughout Broccoli's API:
+
+```rust
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BrokerMessage<T: Clone> {
+    /// Unique identifier for the message (UUID)
+    pub task_id: uuid::Uuid,
+    
+    /// The actual message payload
+    pub payload: T,
+    
+    /// Number of processing attempts made (increments on reject)
+    pub attempts: u8,
+    
+    /// Disambiguator for fairness queue support
+    pub disambiguator: Option<String>,
+    
+    /// Internal metadata (not serialized)
+    #[serde(skip)]
+    pub(crate) metadata: Option<HashMap<String, MetadataTypes>>,
+}
+```
+
+### Fields Explained
+
+- **`task_id: uuid::Uuid`** — A globally unique identifier generated when the message is created. Use this to trace a message through your system.
+- **`payload: T`** — Your application data. The type `T` must implement `Clone + Serialize + DeserializeOwned`.
+- **`attempts: u8`** — Incremented each time the message is rejected. Used by the retry strategy to determine if the message should be retried or moved to the dead-letter queue.
+- **`disambiguator: Option<String>`** — Optional tag for fairness-based queue consumption. Useful when you want to ensure fair distribution across different message sources or tenants.
+
+## Message Lifecycle
+
+Messages in Broccoli follow a well-defined flow:
+
+```
+Published
+    ↓
+In Main Queue (waiting for consumption)
+    ↓
+Consumed (moved to processing queue)
+    ↓
+    ├─ Handler succeeds → Acknowledge → Removed from queue
+    │
+    └─ Handler fails → Reject → Re-enqueued (if retries remain) OR moved to {topic}_failed queue
+```
+
+### Step-by-Step
+
+1. **Published** — You call `queue.publish(topic, payload, options)`, and a new `BrokerMessage` is created with a UUID and `attempts = 0`.
+
+2. **In Main Queue** — The message sits in the broker's main queue, waiting to be consumed.
+
+3. **Consumed** — A consumer calls `queue.consume(topic)` or `queue.process_messages(...)`. The message is moved to a processing queue (per-broker specifics vary).
+
+4. **Processing** — Your handler function processes the message.
+
+5. **Success Path** — If your handler returns `Ok(())`:
+   - Call `queue.acknowledge(topic, message)` to remove it from the processing queue permanently.
+
+6. **Failure Path** — If your handler returns `Err(BroccoliError)`:
+   - `queue.reject(topic, message)` is called.
+   - If `attempts < max_attempts`, the message is re-enqueued with `attempts` incremented.
+   - If `attempts >= max_attempts`, the message is moved to the dead-letter queue (`{topic}_failed`).
+
+## InternalBrokerMessage (Wire Format)
+
+Internally, Broccoli uses `InternalBrokerMessage` for broker communication:
+
+```rust
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct InternalBrokerMessage {
+    pub task_id: String,              // UUID as string
+    pub payload: String,              // Serialized JSON
+    pub attempts: u8,
+    pub disambiguator: Option<String>,
+    pub metadata: Option<HashMap<String, MetadataTypes>>,
+}
+```
+
+This internal format handles serialization to JSON strings for transmission over the broker. **You don't work with this type directly**—Broccoli converts between `BrokerMessage<T>` and `InternalBrokerMessage` automatically.
+
+## Type Safety and Serde
+
+Your message payload type `T` must be serializable and deserializable:
+
+```rust
+use serde::{Serialize, Deserialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MyTask {
+    pub id: String,
+    pub name: String,
+    pub priority: u8,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379").build().await?;
+    
+    let task = MyTask {
+        id: "task-123".to_string(),
+        name: "Process order".to_string(),
+        priority: 1,
+    };
+    
+    // Publish the message
+    let broker_message = queue.publish(
+        "tasks",           // topic
+        None,              // disambiguator
+        &task,
+        None               // options
+    ).await?;
+    
+    println!("Published message with task_id: {}", broker_message.task_id);
+    Ok(())
+}
+```
+
+<Note>
+Your payload type must be `Clone` because Broccoli may need to clone it internally for logging, retry, or handler processing. Make sure your struct derives or implements `Clone`.
+</Note>
+
+## The attempts Field and Retries
+
+The `attempts` field tracks how many times a message has been rejected:
+
+- **On first publish** → `attempts = 0`
+- **On first reject** → `attempts = 1`
+- **On second reject** → `attempts = 2`
+- And so on...
+
+When you call `queue.reject(topic, message)`, Broccoli checks:
+
+```
+if message.attempts < retry_strategy.max_attempts {
+    // Re-enqueue the message (attempts will be incremented)
+} else {
+    // Move to dead-letter queue: {topic}_failed
+}
+```
+
+See [Retry Strategy](/concepts/retry-strategy) for details on configuring max attempts.
+
+## Disambiguator for Fairness
+
+The optional `disambiguator` field enables fair message distribution across different message sources:
+
+```rust
+// Publish messages from two different tenants
+queue.publish("emails", Some("tenant-A".to_string()), &email_a, None).await?;
+queue.publish("emails", Some("tenant-B".to_string()), &email_b, None).await?;
+
+// Consume with fairness enabled
+let options = ConsumeOptions {
+    fairness: Some(true),
+    ..Default::default()
+};
+
+let message = queue.consume("emails", Some(options)).await?;
+// Broccoli ensures messages from tenant-A and tenant-B are interleaved fairly
+```
+
+<Tip>
+Fairness queuing is currently supported by the Redis broker. Other brokers may have different or no support for disambiguators.
+</Tip>
+
+## See Also
+
+- [Queue](/concepts/queue) — Learn about `BroccoliQueue` operations
+- [Retry Strategy](/concepts/retry-strategy) — Configure how `attempts` affects message retry behavior
+- [Brokers](/concepts/brokers) — Understand broker-specific handling of messages

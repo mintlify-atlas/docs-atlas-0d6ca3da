@@ -1,0 +1,431 @@
+---
+title: "Handling Errors and Failed Messages in Broccoli"
+sidebarTitle: "Error Handling"
+description: "Understand BroccoliError variants, configure retry strategies, implement on_error callbacks, and inspect dead-letter queues for failed messages."
+---
+
+Broccoli provides comprehensive error handling with automatic retries, dead-letter queues, and error callbacks. Understanding error types and retry strategies helps you build robust message processing systems.
+
+## BroccoliError Enum
+
+`BroccoliError` represents all possible errors in Broccoli. Each variant indicates a different failure mode:
+
+```rust
+#[derive(Debug, thiserror::Error)]
+pub enum BroccoliError {
+    // Broker connection and pool errors
+    #[error("Broker error: {0}")]
+    Broker(String),
+
+    // Non-idempotent concurrent operation failures (SurrealDB only)
+    #[error("Broker error: non-idempotent operation {0}")]
+    BrokerNonIdempotentOp(String),
+
+    // Retryable non-idempotent operation failures
+    #[error("Broker error: non-idempotent retriable operation {0}")]
+    BrokerNonIdempotentRetriableOp(String),
+
+    // Message publishing failures
+    #[error("Failed to publish message: {0}")]
+    Publish(String),
+
+    // Message consumption failures
+    #[error("Failed to consume message: {0}")]
+    Consume(String),
+
+    // Message acknowledgment failures
+    #[error("Failed to acknowledge message: {0}")]
+    Acknowledge(String),
+
+    // Message rejection/requeue failures
+    #[error("Failed to reject message: {0}")]
+    Reject(String),
+
+    // Message cancellation failures
+    #[error("Failed to cancel message: {0}")]
+    Cancel(String),
+
+    // Message position retrieval failures
+    #[error("Failed to get message position: {0}")]
+    GetMessagePosition(String),
+
+    // JSON serialization/deserialization errors
+    #[error("Serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+
+    // Redis-specific errors (feature-gated)
+    #[cfg(feature = "redis")]
+    #[error("Redis error: {0}")]
+    Redis(#[from] redis::RedisError),
+
+    // SurrealDB-specific errors (feature-gated)
+    #[cfg(feature = "surrealdb")]
+    #[error("SurrealDB error: {0}")]
+    SurrealDB(#[from] surrealdb::Error),
+
+    // Job processing errors
+    #[error("Job error: {0}")]
+    Job(String),
+
+    // Queue status retrieval errors
+    #[error("Queue status error: {0}")]
+    QueueStatus(String),
+
+    // Connection timeout after N retries
+    #[error("Connection timeout after {0} retries")]
+    ConnectionTimeout(u32),
+
+    // Feature not implemented for this broker
+    #[error("Feature not implemented")]
+    NotImplemented,
+}
+```
+
+## Retry Strategy Configuration
+
+Control how failed messages are retried using `RetryStrategy`:
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, RetryStrategy};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Default: 3 retries, retry enabled
+    let default_strategy = RetryStrategy::default();
+
+    // Custom: 5 retries
+    let custom_strategy = RetryStrategy::new()
+        .with_attempts(5)
+        .retry_failed(true);
+
+    // No retries: move failed messages directly to dead-letter queue
+    let no_retry = RetryStrategy::new()
+        .retry_failed(false);
+
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .failed_message_retry_strategy(custom_strategy)
+        .build()
+        .await?;
+
+    Ok(())
+}
+```
+
+## Handler Error Behavior
+
+In `process_messages` and `process_messages_with_handlers`, error handling is automatic:
+
+### process_messages Error Handling
+
+If your handler returns `Err(BroccoliError)`, the message is automatically rejected:
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+use broccoli_queue::error::BroccoliError;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct JobPayload {
+    id: String,
+    task_name: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .failed_message_retry_strategy(Default::default())
+        .build()
+        .await?;
+
+    queue.process_messages(
+        "jobs",
+        Some(4),
+        None,
+        |msg| async move {
+            // Simulate conditional failure
+            if msg.payload.id == "bad-job" {
+                return Err(BroccoliError::Job("Invalid job ID".to_string()));
+            }
+
+            println!("Processing: {}", msg.payload.id);
+            Ok(())
+        },
+    ).await?;
+
+    Ok(())
+}
+```
+
+When `Err` is returned:
+1. Message is automatically **rejected**
+2. Rejection counter increments
+3. If retries remain, message re-enters the queue
+4. If retry limit exceeded, message moves to **dead-letter queue** (`{topic}_failed`)
+
+### process_messages_with_handlers: Custom Error Handling
+
+Use the `on_error` callback for custom error handling logic:
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+use broccoli_queue::error::BroccoliError;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct JobPayload {
+    id: String,
+    task_name: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+
+    queue.process_messages_with_handlers(
+        "jobs",
+        Some(4),
+        None,
+        // Message handler
+        |msg| async move {
+            println!("Processing: {}", msg.payload.id);
+            Ok(())
+        },
+        // Success callback
+        |msg, _result| async move {
+            println!("✓ Successfully processed {}", msg.payload.id);
+            Ok(())
+        },
+        // Error callback
+        |msg, err| async move {
+            eprintln!(
+                "✗ Failed to process {}: {:?}",
+                msg.payload.id,
+                err
+            );
+            // Log to external system, send alert, etc.
+            Ok(())
+        },
+    ).await?;
+
+    Ok(())
+}
+```
+
+The error callback receives:
+- The message that failed
+- The error returned by the handler
+
+Use it to:
+- Log detailed error information
+- Send alerts or notifications
+- Update metrics or dashboards
+- Trigger remediation workflows
+
+## Dead-Letter Queue Inspection
+
+Failed messages (after retry exhaustion) are moved to the **dead-letter queue**:
+
+- Queue name: `{topic}_failed`
+- With fairness: `{topic}_{disambiguator}_failed`
+
+### Inspecting Failed Messages
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct JobPayload {
+    id: String,
+    task_name: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+
+    // Consume from failed queue
+    while let Ok(Some(failed_msg)) = queue
+        .try_consume::<JobPayload>("jobs_failed", None)
+        .await
+    {
+        println!(
+            "Failed message: {} (attempts: {})",
+            failed_msg.payload.id,
+            failed_msg.attempts
+        );
+
+        // Inspect, log, or reprocess
+        queue.acknowledge("jobs_failed", failed_msg).await?;
+    }
+
+    Ok(())
+}
+```
+
+### Reprocessing Failed Messages
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct JobPayload {
+    id: String,
+    task_name: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+
+    // Consume from failed queue
+    let failed_msg = queue
+        .consume::<JobPayload>("jobs_failed", None)
+        .await?;
+
+    // After fixing the underlying issue, republish to main queue
+    queue.publish(
+        "jobs",
+        failed_msg.disambiguator,
+        &failed_msg.payload,
+        None,
+    ).await?;
+
+    // Acknowledge removal from dead-letter queue
+    queue.acknowledge("jobs_failed", failed_msg).await?;
+
+    println!("Requeued failed message");
+    Ok(())
+}
+```
+
+## Handling Specific Error Types
+
+Pattern match on error types for custom handling:
+
+```rust
+use broccoli_queue::error::BroccoliError;
+
+async fn handle_publish_error(err: BroccoliError) {
+    match err {
+        BroccoliError::Broker(msg) => {
+            eprintln!("Broker connection error: {}", msg);
+            // Implement exponential backoff and retry
+        }
+        BroccoliError::Serialization(json_err) => {
+            eprintln!("Failed to serialize message: {}", json_err);
+            // Fix message structure and retry
+        }
+        BroccoliError::ConnectionTimeout(retries) => {
+            eprintln!("Failed after {} retries", retries);
+            // Alert ops team
+        }
+        #[cfg(feature = "redis")]
+        BroccoliError::Redis(redis_err) => {
+            eprintln!("Redis error: {}", redis_err);
+            // Fallback to secondary Redis instance
+        }
+        _ => {
+            eprintln!("Unexpected error: {}", err);
+        }
+    }
+}
+```
+
+## Structured Logging
+
+Enable debug logging to see detailed error information:
+
+```bash
+RUST_LOG=broccoli_queue=debug cargo run
+```
+
+Or in code:
+
+```rust
+env_logger::Builder::from_default_env()
+    .filter_level(log::LevelFilter::Debug)
+    .init();
+```
+
+This shows:
+- Message consumption and acknowledgment details
+- Retry attempts and retry strategy decisions
+- Serialization/deserialization errors
+- Broker-specific errors and warnings
+
+## Error Recovery Patterns
+
+### Exponential Backoff
+
+```rust
+use std::time::Duration;
+
+async fn publish_with_backoff<T>(
+    queue: &broccoli_queue::queue::BroccoliQueue,
+    topic: &str,
+    message: &T,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    T: serde::Serialize + Clone + serde::de::DeserializeOwned,
+{
+    let mut backoff = Duration::from_millis(100);
+
+    for attempt in 0..5 {
+        match queue.publish(topic, None, message, None).await {
+            Ok(msg) => {
+                println!("Published successfully: {}", msg.task_id);
+                return Ok(());
+            }
+            Err(err) => {
+                if attempt < 4 {
+                    eprintln!("Attempt {} failed: {}, backing off...", attempt + 1, err);
+                    tokio::time::sleep(backoff).await;
+                    backoff *= 2;
+                } else {
+                    return Err(Box::new(err));
+                }
+            }
+        }
+    }
+
+    Err("Max retries exceeded".into())
+}
+```
+
+### Circuit Breaker
+
+```rust
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+struct CircuitBreaker {
+    failures: Arc<AtomicU32>,
+    threshold: u32,
+}
+
+impl CircuitBreaker {
+    fn record_failure(&self) {
+        self.failures.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn is_open(&self) -> bool {
+        self.failures.load(Ordering::SeqCst) >= self.threshold
+    }
+
+    fn reset(&self) {
+        self.failures.store(0, Ordering::SeqCst);
+    }
+}
+```
+
+<Tip>
+Use `env_logger` with `RUST_LOG=broccoli_queue=debug` during development and testing to see detailed error information and diagnose issues quickly.
+</Tip>

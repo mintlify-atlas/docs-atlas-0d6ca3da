@@ -1,0 +1,254 @@
+---
+title: "BrokerMessage<T>: Typed Message Wrapper"
+sidebarTitle: "BrokerMessage"
+description: "BrokerMessage<T> wraps your payload with a UUID task_id, attempt count, and optional disambiguator. Learn its fields, constructors, and serde requirements."
+---
+
+`BrokerMessage<T>` is a generic wrapper that pairs your message payload with metadata required for queue processing and tracking. Every message published or consumed through Broccoli is wrapped in this struct, providing a consistent interface regardless of the underlying broker implementation.
+
+## Struct Definition
+
+```rust
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BrokerMessage<T: Clone> {
+    pub task_id: uuid::Uuid,
+    pub payload: T,
+    pub attempts: u8,
+    pub disambiguator: Option<String>,
+}
+```
+
+## Fields
+
+<ResponseField name="task_id" type="uuid::Uuid">
+  Auto-generated UUID v4 that uniquely identifies the message throughout its lifecycle. Used for tracking, deduplication, and correlation across distributed systems. Never changes, even if the message is retried.
+</ResponseField>
+
+<ResponseField name="payload" type="T">
+  The actual message content. Type `T` must implement `Clone + Serialize + DeserializeOwned`. This is the user-provided data you want to process.
+</ResponseField>
+
+<ResponseField name="attempts" type="u8">
+  The number of times processing has been attempted for this message. Starts at `0` when first published. Increments each time the message is rejected and requeued. Compared against the retry strategy's `attempts` limit to determine if the message should go to the dead-letter queue.
+</ResponseField>
+
+<ResponseField name="disambiguator" type="Option<String>">
+  Optional sub-queue key used for fairness routing (when `ConsumeOptions::fairness(true)` is enabled). Allows you to partition a topic into multiple fairness queues, ensuring that different disambiguators get equal processing attention.
+</ResponseField>
+
+## Trait Bounds on Type T
+
+For `BrokerMessage<T>` to be used throughout Broccoli's API, type `T` must implement:
+
+- **`Clone`** — Broccoli clones messages internally for routing and retry logic
+- **`serde::Serialize`** — Payloads are serialized to JSON for broker storage
+- **`serde::de::DeserializeOwned`** — Payloads are deserialized when consumed
+- **`Send + 'static`** (in async contexts) — Required for `process_messages` handlers that run on tokio threads
+
+## Deriving and Construction
+
+`BrokerMessage` itself derives:
+- `Debug` — for diagnostic output
+- `Clone` — for internal cloning during processing
+- `Serialize` — for JSON encoding to the broker
+- `Deserialize` — for JSON decoding from the broker
+
+### BrokerMessage::new
+
+The internal constructor, automatically called by `publish` methods:
+
+```rust
+impl<T: Clone + serde::Serialize> BrokerMessage<T> {
+    pub fn new(payload: T, disambiguator: Option<String>) -> Self {
+        Self {
+            task_id: uuid::Uuid::new_v4(),
+            payload,
+            attempts: 0,
+            disambiguator,
+        }
+    }
+}
+```
+
+Creates a fresh message with a new UUID v4 and `attempts: 0`.
+
+## Usage Examples
+
+### Basic Pattern: Processing a Message
+
+```rust
+use serde::{Serialize, Deserialize};
+use broccoli_queue::queue::BroccoliQueue;
+use broccoli_queue::brokers::broker::BrokerMessage;
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+struct EmailJob {
+    recipient: String,
+    subject: String,
+    body: String,
+}
+
+// Consume and process
+let msg: BrokerMessage<EmailJob> = queue.consume("emails", None).await?;
+
+println!("Task ID: {}", msg.task_id);
+println!("Recipient: {}", msg.payload.recipient);
+println!("Attempt #: {}", msg.attempts);
+
+// Send email...
+send_email(&msg.payload).await?;
+
+// Acknowledge on success
+queue.acknowledge("emails", msg).await?;
+```
+
+### Pattern Matching on Payload
+
+```rust
+match msg.payload {
+    EmailJob { recipient, .. } if recipient.ends_with("@admin.com") => {
+        println!("Priority email to admin");
+    }
+    _ => {
+        println!("Regular email");
+    }
+}
+```
+
+### Handling Retries
+
+The `attempts` field tracks how many times processing has been tried:
+
+```rust
+queue.process_messages(
+    "jobs",
+    None,
+    None,
+    |msg: BrokerMessage<EmailJob>| async move {
+        if msg.attempts > 2 {
+            eprintln!("Message has been retried {} times, may want to log for investigation", msg.attempts);
+        }
+        
+        match send_email(&msg.payload).await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                eprintln!("Attempt {} failed: {}", msg.attempts + 1, e);
+                Err(e)
+            }
+        }
+    },
+).await?;
+```
+
+### Using Disambiguator for Fairness
+
+When publishing with a disambiguator and consuming with fairness enabled:
+
+```rust
+// Publish with a disambiguator (e.g., user ID for fair distribution)
+queue.publish(
+    "tasks",
+    Some("user-123".to_string()),
+    &my_task,
+    None,
+).await?;
+
+// Consume with fairness enabled ensures all users get fair processing
+let msg: BrokerMessage<Task> = queue.consume(
+    "tasks",
+    Some(ConsumeOptions::builder()
+        .fairness(true)
+        .build())
+).await?;
+
+// msg.disambiguator might be "user-123", "user-456", etc.
+println!("Processing for: {}", msg.disambiguator.unwrap_or_default());
+```
+
+### In process_messages_with_handlers
+
+Use destructuring to work with the message:
+
+```rust
+queue.process_messages_with_handlers(
+    "jobs",
+    Some(3),
+    None,
+    // Message handler
+    |msg: BrokerMessage<Task>| async move {
+        let BrokerMessage {
+            task_id,
+            payload,
+            attempts,
+            disambiguator,
+        } = &msg;
+        
+        println!(
+            "Processing task {} (attempt {}) for user {}",
+            task_id,
+            attempts,
+            disambiguator.as_deref().unwrap_or("unknown")
+        );
+        
+        do_work(payload).await
+    },
+    // Success handler
+    |msg: BrokerMessage<Task>, result: String| async move {
+        println!("Task {} completed: {}", msg.task_id, result);
+        Ok(())
+    },
+    // Error handler
+    |msg: BrokerMessage<Task>, err| async move {
+        eprintln!("Task {} failed on attempt {}: {:?}", msg.task_id, msg.attempts, err);
+        Ok(())
+    },
+).await?;
+```
+
+## Serialization Notes
+
+Since `BrokerMessage` derives `Serialize` and `Deserialize`, the entire struct (including `task_id`, `attempts`, and `disambiguator`) is serialized to JSON:
+
+```json
+{
+  "task_id": "550e8400-e29b-41d4-a716-446655440000",
+  "payload": { "recipient": "user@example.com", "subject": "Hello" },
+  "attempts": 0,
+  "disambiguator": "user-123"
+}
+```
+
+The broker stores this JSON, and Broccoli automatically deserializes it when the message is consumed.
+
+## Type Constraints in Practice
+
+When publishing, your type must be serializable:
+
+```rust
+#[derive(Serialize, Deserialize, Clone)]
+struct ValidMessage {
+    id: u32,
+    name: String,
+}
+
+// ✅ This compiles
+queue.publish("topic", None, &ValidMessage { id: 1, name: "test".into() }, None).await?;
+
+// ❌ This would not compile (function pointers don't impl Serialize)
+// queue.publish("topic", None, &|| { println!("hi"); }, None).await?;
+```
+
+When processing, your handler receives `BrokerMessage<T>`:
+
+```rust
+// ✅ Correct: matches the published type
+queue.process_messages(
+    "topic",
+    None,
+    None,
+    |msg: BrokerMessage<ValidMessage>| async move {
+        println!("{}", msg.payload.name);
+        Ok(())
+    },
+).await?;
+```

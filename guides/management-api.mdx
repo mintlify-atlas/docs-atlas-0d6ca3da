@@ -1,0 +1,354 @@
+---
+title: "Inspecting Queue Status with the Management API"
+sidebarTitle: "Management API"
+description: "Enable the management Cargo feature to access queue_status() for real-time visibility into queue depth, processing counts, and failed message totals."
+---
+
+The Management API provides real-time visibility into queue health and status. It's useful for monitoring, alerting, and debugging production systems.
+
+## Enabling the Management Feature
+
+Add the `management` feature to your `Cargo.toml`:
+
+```toml
+[dependencies]
+broccoli_queue = { version = "0.1", features = ["redis", "management"] }
+```
+
+Available features to combine with `management`:
+- `redis` — Redis broker support
+- `rabbitmq` — RabbitMQ broker support
+- `surrealdb` — SurrealDB broker support
+
+Example with multiple features:
+
+```toml
+[dependencies]
+broccoli_queue = { version = "0.1", features = ["redis", "rabbitmq", "management"] }
+```
+
+## queue_status() Method
+
+Query the status of a queue with a single call:
+
+```rust
+pub async fn queue_status(
+    &self,
+    queue_name: String,
+    disambiguator: Option<String>,
+) -> Result<QueueStatus, BroccoliError>
+```
+
+**Arguments:**
+- `queue_name` — Name of the queue to inspect (e.g., `"jobs"`)
+- `disambiguator` — Optional disambiguator for fairness queues (e.g., `Some("tenant-a".to_string())`)
+
+## QueueStatus Struct
+
+The response contains detailed status information:
+
+```rust
+#[derive(Debug, Clone)]
+pub struct QueueStatus {
+    /// Name of the queue
+    pub name: String,
+
+    /// Type of queue (Main, Processing, Failed, Fairness)
+    pub queue_type: QueueType,
+
+    /// Number of messages waiting in the queue
+    pub size: usize,
+
+    /// Number of messages currently being processed
+    pub processing: usize,
+
+    /// Number of messages in the dead-letter queue
+    pub failed: usize,
+
+    /// For fairness queues: number of unique disambiguators
+    pub disambiguator_count: Option<usize>,
+}
+```
+
+## QueueType Enum
+
+```rust
+pub enum QueueType {
+    /// Main queue with pending messages
+    Main,
+    /// Processing queue with in-flight messages
+    Processing,
+    /// Failed queue with dead-lettered messages
+    Failed,
+    /// Fairness queue with round-robin sub-queues
+    Fairness,
+}
+```
+
+## Complete Example
+
+Here's a complete example including feature setup, building the queue, and checking status:
+
+```toml
+# Cargo.toml
+[package]
+name = "queue_monitor"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+broccoli_queue = { version = "0.1", features = ["redis", "management"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+```
+
+```rust
+// main.rs
+use broccoli_queue::queue::BroccoliQueue;
+use broccoli_queue::brokers::management::QueueType;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct JobPayload {
+    id: String,
+    task_name: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Build queue with management support
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .pool_connections(5)
+        .build()
+        .await?;
+
+    // Publish some messages
+    for i in 0..10 {
+        let job = JobPayload {
+            id: format!("job-{}", i),
+            task_name: "process_data".to_string(),
+        };
+
+        queue.publish("jobs", None, &job, None).await?;
+    }
+
+    // Check queue status
+    let status = queue.queue_status("jobs".to_string(), None).await?;
+
+    println!("Queue Status Report");
+    println!("==================");
+    println!("Queue Name: {}", status.name);
+    println!("Queue Type: {:?}", status.queue_type);
+    println!("Messages Waiting: {}", status.size);
+    println!("Messages Processing: {}", status.processing);
+    println!("Messages Failed: {}", status.failed);
+
+    match status.queue_type {
+        QueueType::Fairness => {
+            if let Some(count) = status.disambiguator_count {
+                println!("Disambiguators: {}", count);
+            }
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+```
+
+Output:
+```
+Queue Status Report
+==================
+Queue Name: jobs
+Queue Type: Main
+Messages Waiting: 10
+Messages Processing: 0
+Messages Failed: 0
+```
+
+## Monitoring Use Cases
+
+### Health Checks
+
+Monitor queue health as part of your application's health check endpoint:
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+
+async fn health_check(queue: &BroccoliQueue) -> Result<(), String> {
+    let status = queue
+        .queue_status("jobs".to_string(), None)
+        .await
+        .map_err(|e| format!("Failed to get queue status: {}", e))?;
+
+    // Alert if too many failed messages
+    if status.failed > 100 {
+        return Err(format!("Too many failed messages: {}", status.failed));
+    }
+
+    // Alert if processing queue is backed up
+    if status.processing > 50 {
+        return Err(format!("Processing queue backed up: {}", status.processing));
+    }
+
+    Ok(())
+}
+```
+
+### Queue Depth Monitoring
+
+Monitor queue depth for autoscaling decisions:
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+
+async fn get_queue_metrics(queue: &BroccoliQueue) -> Result<QueueMetrics, Box<dyn std::error::Error>> {
+    let status = queue.queue_status("jobs".to_string(), None).await?;
+
+    Ok(QueueMetrics {
+        queue_depth: status.size,
+        processing_count: status.processing,
+        failed_count: status.failed,
+        backpressure: status.size + status.processing > 1000,
+    })
+}
+
+struct QueueMetrics {
+    queue_depth: usize,
+    processing_count: usize,
+    failed_count: usize,
+    backpressure: bool,
+}
+```
+
+### Dead-Letter Queue Alerts
+
+Alert when dead-letter queue grows:
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+
+async fn check_dead_letter_queue(queue: &BroccoliQueue) -> Result<(), Box<dyn std::error::Error>> {
+    let status = queue.queue_status("jobs_failed".to_string(), None).await?;
+
+    if status.failed > 0 {
+        eprintln!(
+            "⚠️  Warning: {} messages in dead-letter queue",
+            status.failed
+        );
+
+        if status.failed > 500 {
+            eprintln!("🚨 Critical: {} messages in dead-letter queue!", status.failed);
+            // Trigger PagerDuty/Slack alert
+        }
+    }
+
+    Ok(())
+}
+```
+
+### Fairness Queue Diagnostics
+
+Inspect per-tenant queue status:
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+
+async fn tenant_queue_diagnostics(
+    queue: &BroccoliQueue,
+    tenant_id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let status = queue
+        .queue_status(
+            "orders".to_string(),
+            Some(tenant_id.to_string()),
+        )
+        .await?;
+
+    println!("Tenant {} diagnostics:", tenant_id);
+    println!("  Pending: {}", status.size);
+    println!("  Processing: {}", status.processing);
+    println!("  Failed: {}", status.failed);
+
+    if status.size > 1000 {
+        println!("  ⚠️  High queue depth!");
+    }
+
+    Ok(())
+}
+```
+
+## Monitoring Dashboard Pattern
+
+Build a monitoring dashboard by periodically querying status:
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+use std::time::Duration;
+use tokio::time::interval;
+
+async fn monitoring_loop(queue: BroccoliQueue) {
+    let mut ticker = interval(Duration::from_secs(10));
+
+    loop {
+        ticker.tick().await;
+
+        match queue.queue_status("jobs".to_string(), None).await {
+            Ok(status) => {
+                // Send to metrics system (Prometheus, DataDog, etc.)
+                println!(
+                    "gauge:queue.size={} gauge:queue.processing={} gauge:queue.failed={}",
+                    status.size, status.processing, status.failed
+                );
+            }
+            Err(e) => {
+                eprintln!("Failed to get queue status: {}", e);
+            }
+        }
+    }
+}
+```
+
+## Limitations
+
+- Status snapshots are point-in-time — they reflect the queue state at the moment of the call
+- For high-frequency status checks, consider caching results for a few seconds to reduce broker load
+- Management API has minimal overhead but should still be used judiciously in high-throughput systems
+
+<Note>
+The `management` feature is additive and does not change publish/consume behavior. You can enable it in production for monitoring without affecting existing code or performance characteristics.
+</Note>
+
+## Exporting Metrics
+
+Export queue metrics to external monitoring systems:
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+
+async fn export_metrics_to_prometheus(
+    queue: &BroccoliQueue,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let status = queue.queue_status("jobs".to_string(), None).await?;
+
+    // Example: publish to Prometheus/OpenMetrics endpoint
+    let metrics = format!(
+        "# HELP broccoli_queue_size Number of messages in queue\n\
+         # TYPE broccoli_queue_size gauge\n\
+         broccoli_queue_size{{queue=\"jobs\"}} {}\n\
+         # HELP broccoli_queue_processing Messages being processed\n\
+         # TYPE broccoli_queue_processing gauge\n\
+         broccoli_queue_processing{{queue=\"jobs\"}} {}\n\
+         # HELP broccoli_queue_failed Messages in dead-letter queue\n\
+         # TYPE broccoli_queue_failed gauge\n\
+         broccoli_queue_failed{{queue=\"jobs\"}} {}\n",
+        status.size, status.processing, status.failed
+    );
+
+    println!("{}", metrics);
+    Ok(())
+}
+```
+
+This allows integration with standard monitoring stacks like Prometheus, Grafana, and AlertManager.

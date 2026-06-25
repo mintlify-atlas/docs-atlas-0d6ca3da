@@ -1,0 +1,103 @@
+---
+title: "Installing Broccoli in Your Rust Project"
+sidebarTitle: "Installation"
+description: "Add broccoli_queue to Cargo.toml, select a broker feature flag, and configure optional features like management and scheduling."
+---
+
+Installing Broccoli is straightforward. Add it to your `Cargo.toml`, choose your broker backend via feature flags, and you're ready to start building message-driven applications.
+
+## Cargo.toml Snippets
+
+Select the broker(s) that best fit your infrastructure:
+
+<CodeGroup>
+```toml Redis (Default)
+[dependencies]
+broccoli_queue = "0.4.6"
+```
+
+```toml Redis (Explicit)
+[dependencies]
+broccoli_queue = { version = "0.4.6", features = ["redis"] }
+```
+
+```toml RabbitMQ
+[dependencies]
+broccoli_queue = { version = "0.4.6", features = ["rabbitmq"] }
+```
+
+```toml SurrealDB
+[dependencies]
+broccoli_queue = { version = "0.4.6", features = ["surrealdb"] }
+```
+
+```toml All Backends
+[dependencies]
+broccoli_queue = { version = "0.4.6", features = ["redis", "rabbitmq", "surrealdb"] }
+```
+</CodeGroup>
+
+## Feature Flags
+
+Broccoli uses feature flags to enable optional functionality and select broker backends:
+
+| Feature | Purpose | Default |
+|---------|---------|---------|
+| `redis` | Redis message broker backend (via `bb8-redis`) | ✅ Yes |
+| `rabbitmq` | RabbitMQ message broker backend (via `lapin` and `deadpool-lapin`) | ❌ No |
+| `surrealdb` | SurrealDB message broker backend | ❌ No |
+| `management` | Enables the queue management API (`queue_status()` method); adds `derive_more` dependency | ❌ No |
+| `test-fairness` | Internal testing flag for fairness queue tests | ❌ No (do not use in production) |
+
+### Using the Management Feature
+
+The `management` feature adds access to the queue management API, allowing you to query queue status and monitor message processing:
+
+```toml
+[dependencies]
+broccoli_queue = { version = "0.4.6", features = ["redis", "management"] }
+```
+
+With this feature enabled, you can call:
+
+```rust
+let status = queue.queue_status("jobs".to_string(), None).await?;
+println!("Queue status: {:?}", status);
+```
+
+<Warning>
+  You must enable **at least one broker feature** (`redis`, `rabbitmq`, or `surrealdb`). Attempting to compile without any broker feature will result in a compile error:
+
+  ```
+  error: You must enable at least one of the following features: redis, rabbitmq, surrealdb
+  ```
+</Warning>
+
+## Rust Edition
+
+Broccoli requires Rust edition **2021** or later. This is enforced in `Cargo.toml`. Ensure your project is configured with:
+
+```toml
+[package]
+edition = "2021"
+```
+
+If you're on an older edition, you can update it by running:
+
+```bash
+cargo fix --edition-2021
+```
+
+## Installation Verification
+
+After adding Broccoli to your `Cargo.toml`, verify the installation works:
+
+```bash
+cargo check
+```
+
+If compilation succeeds, you're all set! Now head to the [Quickstart](/quickstart) to begin using Broccoli.
+
+<Note>
+  The default feature is `redis`. If you specify other features explicitly (e.g., `features = ["rabbitmq"]`), the default is not included. To use multiple backends, list all explicitly: `features = ["redis", "rabbitmq"]`.
+</Note>

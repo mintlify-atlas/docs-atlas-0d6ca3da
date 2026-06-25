@@ -1,0 +1,337 @@
+---
+title: "Management API: Queue Status and Monitoring"
+sidebarTitle: "Management"
+description: "The management Cargo feature unlocks queue_status() on BroccoliQueue, returning QueueStatus with live counts of pending, processing, and failed messages."
+---
+
+## Overview
+
+The **management** feature provides real-time visibility into queue state via the `queue_status()` method. When enabled, you gain access to live counts of pending, processing, and failed messages—essential for monitoring, observability, and operational dashboards.
+
+This feature is **opt-in** because:
+- Not all brokers support efficient queue inspection
+- Status queries incur broker I/O overhead
+- Most applications don't need real-time monitoring
+
+Once enabled, querying queue status is as simple as:
+
+```rust
+let status = queue.queue_status("jobs".to_string(), None).await?;
+println!("Pending: {}, Processing: {}, Failed: {}", 
+    status.size, status.processing, status.failed);
+```
+
+## Enabling the Management Feature
+
+Add the `management` feature to your `Cargo.toml`:
+
+```toml
+[dependencies]
+broccoli_queue = { version = "0.1", features = ["redis", "management"] }
+```
+
+If management is not enabled, the `queue_status()` method will not be available on `BroccoliQueue`, and any code calling it will fail to compile.
+
+## QueueStatus Struct
+
+The `queue_status()` method returns a `QueueStatus` struct containing detailed information about a queue's state.
+
+<ResponseField name="name" type="String">
+The name of the queue being inspected. For fairness queues with a disambiguator, this will be formatted as `{queue_name}_{disambiguator}`.
+</ResponseField>
+
+<ResponseField name="queue_type" type="QueueType">
+An enum variant indicating which queue was inspected. See [QueueType](#queuetype-enum) for details.
+</ResponseField>
+
+<ResponseField name="size" type="usize">
+The number of messages currently waiting to be consumed in the main queue. This is the count of pending work.
+</ResponseField>
+
+<ResponseField name="processing" type="usize">
+The number of messages currently being processed (in the processing queue). These are messages that have been consumed but not yet acknowledged or rejected.
+</ResponseField>
+
+<ResponseField name="failed" type="usize">
+The number of messages that have failed and moved to the dead-letter queue. These messages exceeded retry attempts or were explicitly rejected.
+</ResponseField>
+
+<ResponseField name="disambiguator_count" type="Option<usize>">
+**Only present for fairness queues**. When `queue_type` is `Fairness` and no disambiguator filter is applied, this field contains the count of unique disambiguators (sub-queues) in the fairness queue.
+
+For main/processing/failed queues, or when filtering by a specific disambiguator, this is `None`.
+</ResponseField>
+
+### Example: Interpreting QueueStatus
+
+```rust
+let status = queue.queue_status("jobs".to_string(), None).await?;
+
+// Healthy queue
+if status.size == 0 && status.processing == 0 && status.failed == 0 {
+    println!("Queue is idle");
+}
+
+// High processing load
+if status.processing > 10 {
+    println!("Many messages being processed; scale up consumers");
+}
+
+// Dead-letter queue backing up
+if status.failed > 100 {
+    println!("Investigate failures; consider alerting ops");
+}
+```
+
+## QueueType Enum
+
+The `queue_type` field indicates which queue tier the status represents.
+
+<ResponseField name="Main" type="QueueType::Main">
+The primary queue containing messages waiting to be consumed.
+</ResponseField>
+
+<ResponseField name="Processing" type="QueueType::Processing">
+The processing queue containing messages currently being handled by consumers.
+</ResponseField>
+
+<ResponseField name="Failed" type="QueueType::Failed">
+The dead-letter queue containing messages that failed processing and exhausted retries.
+</ResponseField>
+
+<ResponseField name="Fairness" type="QueueType::Fairness">
+A fairness sub-queue for a specific disambiguator. Only present when fairness queuing is in use.
+</ResponseField>
+
+<Note>
+`QueueType` derives `Display` via the `derive_more` crate, so you can format it as a string:
+```rust
+println!("Queue type: {}", status.queue_type);  // Prints: "main", "processing", "failed", "fairness"
+```
+</Note>
+
+## queue_status() Method
+
+The `queue_status()` method is available on `BroccoliQueue` when the `management` feature is enabled.
+
+### Signature
+
+```rust
+#[cfg(feature = "management")]
+pub async fn queue_status(
+    &self,
+    queue_name: String,
+    disambiguator: Option<String>,
+) -> Result<QueueStatus, BroccoliError>
+```
+
+### Parameters
+
+<ParamField path="queue_name" type="String" required>
+The name of the topic/queue to inspect. Cannot be empty (prevents dangerous `KEYS *` scans on Redis).
+</ParamField>
+
+<ParamField path="disambiguator" type="Option<String>">
+Optional. If `Some`, inspect the fairness sub-queue for that specific disambiguator. If `None`, inspect the main queue (or all disambiguators for fairness queues).
+</ParamField>
+
+### Returns
+
+`Result<QueueStatus, BroccoliError>` where:
+- **Success**: A `QueueStatus` struct with current queue metrics
+- **Error**: `BroccoliError::QueueStatus` if the broker fails to retrieve status; `BroccoliError::Broker` for other infrastructure errors
+
+## Basic Example
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Build queue with management feature
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .pool_connections(5)
+        .build()
+        .await?;
+
+    // Query status for "jobs" queue
+    let status = queue.queue_status("jobs".to_string(), None).await?;
+
+    println!("Queue: {}", status.name);
+    println!("Type: {}", status.queue_type);
+    println!("Pending: {}", status.size);
+    println!("Processing: {}", status.processing);
+    println!("Failed: {}", status.failed);
+
+    Ok(())
+}
+```
+
+## Fairness Queue Example
+
+When using fairness queues (e.g., for ensuring equal throughput across customers), you can inspect individual sub-queues:
+
+```rust
+use broccoli_queue::queue::ConsumeOptionsBuilder;
+
+// Publish messages with different disambiguators (e.g., customer IDs)
+let msg1 = serde_json::json!({"task": "process"});
+let msg2 = serde_json::json!({"task": "analyze"});
+
+queue.publish("tasks", Some("customer-1".to_string()), &msg1, None).await?;
+queue.publish("tasks", Some("customer-2".to_string()), &msg2, None).await?;
+
+// Get overall fairness queue status
+let overall = queue.queue_status("tasks".to_string(), None).await?;
+println!("Total pending: {}", overall.size);
+println!("Sub-queues: {:?}", overall.disambiguator_count);  // Some(2)
+
+// Get status for specific customer
+let customer1_status = queue
+    .queue_status("tasks".to_string(), Some("customer-1".to_string()))
+    .await?;
+println!("Customer 1 pending: {}", customer1_status.size);
+
+// Consume with fairness enabled
+let consume_opts = ConsumeOptionsBuilder::new()
+    .fairness(true)
+    .build();
+let message = queue.consume::<serde_json::Value>("tasks", Some(consume_opts)).await?;
+```
+
+## Broker Support
+
+| Broker | Management Support | Notes |
+|--------|-------------------|-------|
+| Redis | ✅ Fully supported | Efficient list/set operations for status queries |
+| RabbitMQ | ✅ Fully supported | Uses broker introspection APIs |
+| SurrealDB | ⚠️ Limited | Not all management operations fully implemented |
+
+If you attempt to call `queue_status()` on a broker that doesn't support the management feature, you will receive a `BroccoliError::NotImplemented` or `BroccoliError::QueueStatus` error.
+
+## Health Check Example
+
+A common use case is exposing queue status via a health-check endpoint:
+
+```rust
+use axum::{routing::get, Router, Json};
+use broccoli_queue::queue::BroccoliQueue;
+use serde_json::json;
+use std::sync::Arc;
+
+async fn health_check(queue: Arc<BroccoliQueue>) -> Json<serde_json::Value> {
+    match queue.queue_status("priority-jobs".to_string(), None).await {
+        Ok(status) => {
+            Json(json!({
+                "status": "healthy",
+                "queue_name": status.name,
+                "pending": status.size,
+                "processing": status.processing,
+                "failed": status.failed,
+            }))
+        }
+        Err(e) => {
+            Json(json!({
+                "status": "unhealthy",
+                "error": e.to_string(),
+            }))
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let queue = Arc::new(
+        BroccoliQueue::builder("redis://localhost:6379")
+            .build()
+            .await
+            .expect("Failed to build queue")
+    );
+
+    let app = Router::new()
+        .route("/health", get(health_check))
+        .with_state(queue);
+
+    axum::Server::bind(&"0.0.0.0:3000".parse().unwrap())
+        .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .await
+        .expect("Server failed");
+}
+```
+
+## Polling Strategy
+
+For dashboards or monitoring, consider polling queue status at reasonable intervals:
+
+```rust
+use std::time::Duration;
+
+async fn monitor_queue(queue: Arc<BroccoliQueue>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(5));
+
+    loop {
+        interval.tick().await;
+
+        match queue.queue_status("jobs".to_string(), None).await {
+            Ok(status) => {
+                // Send metrics to observability system (e.g., Prometheus)
+                metrics::gauge!("queue.pending", status.size as f64);
+                metrics::gauge!("queue.processing", status.processing as f64);
+                metrics::gauge!("queue.failed", status.failed as f64);
+            }
+            Err(e) => {
+                log::error!("Failed to fetch queue status: {}", e);
+            }
+        }
+    }
+}
+```
+
+<Tip>
+Polling `queue_status()` every 5–10 seconds is a good starting point. Adjust based on your monitoring granularity requirements and broker performance. For high-frequency monitoring, consider caching the status or using broker-native metrics instead.
+</Tip>
+
+## Error Handling
+
+The `queue_status()` method returns `Result<QueueStatus, BroccoliError>`. Common error scenarios:
+
+| Error | Cause | Action |
+|-------|-------|--------|
+| `BroccoliError::QueueStatus(msg)` | Broker failed to retrieve status | Retry after delay; check broker logs |
+| `BroccoliError::Broker(msg)` | Connection or authentication failure | Verify broker connectivity and credentials |
+| `BroccoliError::NotImplemented` | Broker doesn't support management API | Use a different broker or feature combination |
+
+Always wrap calls in `?` or pattern-match to handle errors gracefully:
+
+```rust
+match queue.queue_status("jobs".to_string(), None).await {
+    Ok(status) => {
+        // Process status
+    }
+    Err(BroccoliError::NotImplemented) => {
+        eprintln!("Management not supported for this broker");
+    }
+    Err(e) => {
+        eprintln!("Failed to get queue status: {}", e);
+    }
+}
+```
+
+## Feature Compilation
+
+The management feature is **only** active if explicitly enabled:
+
+```toml
+# With management
+broccoli_queue = { version = "0.1", features = ["redis", "management"] }
+
+# Without management (no queue_status() available)
+broccoli_queue = { version = "0.1", features = ["redis"] }
+```
+
+Code using `queue_status()` will fail to compile if the feature is not enabled. Use conditional compilation if you want optional management support:
+
+```rust
+#[cfg(feature = "management")]
+let status = queue.queue_status("jobs".to_string(), None).await?;
+```

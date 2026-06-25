@@ -1,0 +1,366 @@
+---
+title: "Redis Broker: Default Backend for Broccoli Queue"
+sidebarTitle: "Redis"
+description: "Use Redis as Broccoli's message broker with bb8 connection pooling, priority sorted sets, fairness sub-queues, and native message scheduling."
+---
+
+## Overview
+
+Redis is the **default and recommended message broker** for Broccoli Queue. It provides excellent performance, flexibility, and a rich set of features including priority-based message ordering, fairness queue support, and message scheduling. Redis uses **bb8 connection pooling** for efficient resource management and atomic operations via Lua scripting for consistency.
+
+Redis is ideal for applications that need:
+- High throughput message processing
+- Priority-based queue ordering
+- Fair distribution across multiple message sources (fairness queuing)
+- Scheduled message delivery
+- Straightforward deployment with minimal setup
+
+## Setup
+
+### Installation
+
+Add the Redis feature to your `Cargo.toml`:
+
+```toml
+[dependencies]
+broccoli_queue = { version = "0.4.6", features = ["redis"] }
+```
+
+Or use the default feature set (Redis is included by default):
+
+```toml
+[dependencies]
+broccoli_queue = "0.4.6"
+```
+
+### Connection URL Format
+
+Redis connection URLs follow the standard format:
+
+```
+redis://host:port
+redis://user:password@host:port
+```
+
+**Examples:**
+- Local Redis: `redis://localhost:6379`
+- Remote with credentials: `redis://myuser:mypassword@redis.example.com:6379`
+
+### Starting Redis
+
+Use Docker to quickly start a Redis instance:
+
+```bash
+docker run -d --name redis -p 6379:6379 redis:latest
+```
+
+For production, consider using a managed Redis service or a properly configured Redis deployment.
+
+## Basic Usage
+
+### Creating a Queue
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize)]
+struct MyTask {
+    id: String,
+    data: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Create a queue with the default Redis broker
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .pool_connections(10)
+        .build()
+        .await?;
+
+    // Publish a message
+    let task = MyTask {
+        id: "task-1".to_string(),
+        data: "process this data".to_string(),
+    };
+    queue.publish("my_queue", None, &task, None).await?;
+
+    // Consume a message
+    let message = queue.consume::<MyTask>("my_queue", None).await?;
+    println!("Received: {:?}", message);
+
+    // Acknowledge the message
+    queue.acknowledge("my_queue", message).await?;
+
+    Ok(())
+}
+```
+
+### Connection Pooling
+
+The Redis broker uses **bb8** for connection pooling with configurable parameters:
+
+```rust
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .pool_connections(20)  // Maximum pool size (default: 10)
+    .build()
+    .await?;
+```
+
+**Pool Configuration:**
+- **Default max connections:** 10
+- **Connection timeout:** 2 seconds
+- **Queue mode:** FIFO
+
+The pool automatically handles connection recycling and maintains a healthy set of connections to Redis.
+
+## How Redis Queues Work
+
+### Queue Structure
+
+Broccoli maintains three types of Redis data structures for each queue:
+
+1. **Main Queue** (sorted set): `{topic}`
+   - Stores active messages ready to be consumed
+   - Scored by priority and timestamp for ordering
+
+2. **Processing Queue** (list): `{topic}_processing`
+   - Messages currently being processed
+   - Allows tracking in-flight messages
+
+3. **Failed Queue** (list): `{topic}_failed`
+   - Messages that have exhausted retry attempts
+   - Can be inspected for debugging
+
+### Atomic Message Consumption
+
+Message consumption uses **Redis Lua scripting** for atomicity. When a message is consumed, the ZPOPMIN operation is combined with an LPUSH to the processing queue in a single script, ensuring no message is lost even if the consumer crashes.
+
+## Priority Ordering
+
+Redis uses **sorted sets** with priority-based scoring:
+
+- **Score calculation:** `priority * 1e15 + timestamp_nanos`
+- **Priority range:** 1–5 (where 1 = highest priority)
+- **Example:** A priority-1 message added at nanosecond 1000 has score `1e15 + 1000`
+
+Higher priority messages are consumed first (ZPOPMIN returns lowest score first, which corresponds to highest priority).
+
+```rust
+use broccoli_queue::queue::PublishOptions;
+
+let options = PublishOptions {
+    priority: Some(1),  // Highest priority
+    ..Default::default()
+};
+
+queue.publish("my_queue", None, &task, Some(options)).await?;
+```
+
+## Fairness Queuing
+
+<Note>
+Redis is the **only Broccoli broker** that supports fairness queuing. This feature is not available with RabbitMQ or SurrealDB.
+</Note>
+
+Fairness queuing ensures that messages from different sources (disambiguators) are processed in a round-robin fashion, preventing one source from starving others.
+
+### How It Works
+
+When using fairness queuing, Broccoli creates **per-source sub-queues**:
+
+- **Sub-queue:** `{topic}_{disambiguator}_queue` (sorted set)
+- **Processing queue:** `{topic}_{disambiguator}_processing` (list)
+- **Fairness tracking:** `{topic}_fairness_set` (set of active disambiguators)
+- **Round-robin list:** `{topic}_fairness_round_robin` (list for FIFO cycling)
+
+### Usage Example
+
+```rust
+use broccoli_queue::queue::ConsumeOptions;
+
+// Publish messages with a disambiguator
+queue.publish("tasks", Some("user-1".to_string()), &task1, None).await?;
+queue.publish("tasks", Some("user-2".to_string()), &task2, None).await?;
+
+// Consume with fairness enabled
+let options = ConsumeOptions {
+    fairness: Some(true),
+    ..Default::default()
+};
+
+let message = queue.consume("tasks", Some(options)).await?;
+```
+
+Messages are consumed in round-robin order across different disambiguators, ensuring fair resource distribution.
+
+## Message Scheduling
+
+Broccoli's Redis broker supports **message scheduling and delays**. Scheduled messages are held in a Redis sorted set and automatically moved to the main queue when their scheduled time arrives.
+
+### Enabling Scheduling
+
+Scheduling must be enabled in the broker configuration:
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .enable_scheduling(true)
+    .build()
+    .await?;
+```
+
+### Scheduling Messages
+
+```rust
+use broccoli_queue::queue::PublishOptions;
+use std::time::Duration;
+
+// Schedule with a delay
+let options = PublishOptions {
+    delay: Some(Duration::from_secs(60)),
+    ..Default::default()
+};
+queue.publish("tasks", None, &task, Some(options)).await?;
+
+// Schedule at a specific time
+use time::OffsetDateTime;
+
+let when = OffsetDateTime::now_utc() + time::Duration::hours(1);
+let options = PublishOptions {
+    scheduled_at: Some(when),
+    ..Default::default()
+};
+queue.publish("tasks", None, &task, Some(options)).await?;
+```
+
+The broker runs a background task that periodically checks for ready messages and moves them to the main queue.
+
+## Message TTL
+
+Messages can be given a Time-To-Live (TTL) to automatically expire:
+
+```rust
+use broccoli_queue::queue::PublishOptions;
+use std::time::Duration;
+
+let options = PublishOptions {
+    ttl: Some(Duration::from_secs(3600)),  // Expires in 1 hour
+    ..Default::default()
+};
+
+queue.publish("tasks", None, &task, Some(options)).await?;
+```
+
+## Error Handling and Retries
+
+Failed messages are automatically retried with configurable attempts:
+
+```rust
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .retry_attempts(5)  // Default: 3
+    .retry_failed(true) // Default: true
+    .build()
+    .await?;
+```
+
+When a message is rejected:
+1. Attempts counter is incremented
+2. If attempts < retry_attempts, the message is re-queued
+3. If attempts >= retry_attempts, the message moves to the failed queue
+
+## Management and Monitoring
+
+The Redis broker supports the **management feature** for queue introspection:
+
+```rust
+#[cfg(feature = "management")]
+{
+    let status = queue.queue_status("my_queue").await?;
+    println!("Main queue: {} messages", status.main);
+    println!("Processing: {} messages", status.processing);
+    println!("Failed: {} messages", status.failed);
+}
+```
+
+<Note>
+The management feature requires the `management` feature flag in `Cargo.toml`:
+```toml
+broccoli_queue = { version = "0.4.6", features = ["redis", "management"] }
+```
+</Note>
+
+## Performance Considerations
+
+### Benchmarks
+
+Broccoli's Redis broker achieves excellent throughput:
+- **100 messages:** ~6,000–8,000 ops/sec
+- **1,000 messages:** ~8,000–10,000 ops/sec
+- **10,000 messages:** ~9,000–11,000 ops/sec
+
+Performance varies based on:
+- Redis server capacity and network latency
+- Message size
+- Retry rate and failure handling
+- Connection pool size
+
+### Optimization Tips
+
+1. **Adjust pool size** for your workload:
+   ```rust
+   .pool_connections(50)  // For high concurrency
+   ```
+
+2. **Batch operations** when possible:
+   ```rust
+   queue.publish_batch("tasks", None, &messages, None).await?;
+   ```
+
+3. **Use appropriate priority** to avoid queue congestion:
+   ```rust
+   .priority: Some(5)  // Lower priority for background tasks
+   ```
+
+4. **Enable auto-acknowledge** for fire-and-forget scenarios:
+   ```rust
+   let options = ConsumeOptions {
+       auto_ack: Some(true),
+       ..Default::default()
+   };
+   ```
+
+## Troubleshooting
+
+### Connection Timeouts
+
+If you see "Failed to get redis connection" errors:
+
+1. Verify Redis is running and accessible
+2. Check firewall rules and network connectivity
+3. Increase connection pool size if under high load
+4. Monitor Redis memory usage
+
+### Message Loss Prevention
+
+- Use **acknowledged consumption** (not auto-ack) for critical tasks
+- Enable **persistence** in Redis (AOF or RDB)
+- Consider **replication** for production environments
+- Test failure scenarios in staging
+
+### Queue Size Management
+
+Monitor queue sizes to prevent unbounded growth:
+
+```rust
+#[cfg(feature = "management")]
+{
+    let sizes = queue.size("my_queue").await?;
+    for (queue_name, count) in sizes {
+        if count > 10000 {
+            eprintln!("Queue {} is growing: {} messages", queue_name, count);
+        }
+    }
+}
+```
