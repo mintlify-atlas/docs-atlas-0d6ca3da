@@ -1,14 +1,14 @@
 ---
-title: "BroccoliQueue: Full API Method Reference"
+title: "BroccoliQueue: Complete API Reference with Methods"
 sidebarTitle: "BroccoliQueue"
-description: "Complete reference for BroccoliQueue methods: publish, consume, acknowledge, reject, cancel, size, process_messages, and process_messages_with_handlers."
+description: "Complete API reference for BroccoliQueue: publish, consume, acknowledge, reject, process_messages, and manage async message queues."
 ---
 
 BroccoliQueue is the main entry point for interacting with Broccoli, an async message queue library for Rust. It provides methods for publishing, consuming, and processing messages across multiple broker backends (Redis, RabbitMQ, SurrealDB). The struct implements `Clone` and is backed by an `Arc`, making it safe and efficient to share across async tasks and threads.
 
-## struct BroccoliQueue
+## BroccoliQueue
 
-The core queue interface for message broker operations. BroccoliQueue is a cloneable handle that wraps an `Arc<Box<dyn Broker>>`, allowing it to be cheaply cloned and shared across concurrent tasks without contention.
+The core queue interface for message broker operations. BroccoliQueue is a cloneable handle that wraps an `Arc`, allowing it to be cheaply cloned and shared across concurrent tasks without contention.
 
 ```rust
 pub struct BroccoliQueue {
@@ -22,7 +22,7 @@ impl Clone for BroccoliQueue {
 
 ## BroccoliQueue::builder
 
-Creates a new builder for configuring and constructing a BroccoliQueue instance.
+Creates a new `BroccoliQueueBuilder` for configuring and constructing a BroccoliQueue instance.
 
 <ParamField path="broker_url" type="impl Into<String>" required>
   The URL of the message broker. Examples: `redis://localhost:6379`, `amqp://guest:guest@localhost:5672`, `ws://localhost:8000`
@@ -41,6 +41,41 @@ let queue = BroccoliQueue::builder("redis://localhost:6379")
     .enable_scheduling(true)
     .build()
     .await?;
+```
+
+## BroccoliQueue::builder_with
+
+Creates a new `BroccoliQueueBuilder` configured with an existing SurrealDB connection.
+
+<Note>
+  This method is only available with the `surrealdb` feature flag enabled.
+</Note>
+
+<ParamField path="db" type="surrealdb::Surreal\<surrealdb::engine::any::Any\>" required>
+  An existing SurrealDB database connection to reuse
+</ParamField>
+
+```rust
+#[cfg(feature = "surrealdb")]
+pub fn builder_with(db: surrealdb::Surreal<surrealdb::engine::any::Any>) -> BroccoliQueueBuilder
+```
+
+Usage with SurrealDB feature:
+
+```rust
+#[cfg(feature = "surrealdb")]
+{
+    let db = surrealdb::Surreal::new::<surrealdb::engine::any::Any>("surreal://localhost:8000")
+        .await?
+        .use_ns("broccoli")
+        .use_db("queue")
+        .await?;
+
+    let queue = BroccoliQueue::builder_with(db)
+        .failed_message_retry_strategy(RetryStrategy::new().with_attempts(5))
+        .build()
+        .await?;
+}
 ```
 
 ## BroccoliQueueBuilder Methods
@@ -203,6 +238,8 @@ let broker_msgs = queue.publish_batch(
 println!("Published {} messages", broker_msgs.len());
 ```
 
+## BroccoliQueue Consumer Methods
+
 ## BroccoliQueue::consume
 
 Blocks and consumes a single message from the specified topic. This method will wait indefinitely until a message is available.
@@ -285,7 +322,7 @@ Blocks and consumes up to `batch_size` messages within the specified timeout dur
 </ParamField>
 
 <ParamField path="timeout" type="time::Duration" required>
-  How long to wait for the batch to be consumed
+  How long to wait for the batch to be consumed (from the `time` crate)
 </ParamField>
 
 <ParamField path="options" type="Option<ConsumeOptions>" required>
@@ -450,9 +487,11 @@ for (queue_name, count) in sizes {
 }
 ```
 
+## BroccoliQueue Handler Methods
+
 ## BroccoliQueue::process_messages
 
-Spawns an async message processor that continuously consumes messages and applies a handler function. This method runs indefinitely.
+Spawns an async message processor that continuously consumes messages and applies a handler function. **This method runs indefinitely** — it will not return unless the handler returns an error or the task is cancelled.
 
 <Note>
   Type `T` must implement `Clone + Serialize + DeserializeOwned + Send + 'static`.
@@ -509,7 +548,11 @@ queue.process_messages(
 
 ## BroccoliQueue::process_messages_with_handlers
 
-Spawns an async message processor with separate success and error handlers. Provides fine-grained control over post-processing behavior.
+Spawns an async message processor with separate success and error handlers. Provides fine-grained control over post-processing behavior. **This method runs indefinitely** — it will not return unless the handler returns an error or the task is cancelled.
+
+<Note>
+  The `on_success` and `on_error` callbacks receive both the `BrokerMessage<T>` and either the handler's result `R` or the error, respectively.
+</Note>
 
 <Note>
   Type `T` must implement `Clone + Serialize + DeserializeOwned + Send + 'static`.
@@ -532,11 +575,11 @@ Spawns an async message processor with separate success and error handlers. Prov
 </ParamField>
 
 <ParamField path="on_success" type="S" required>
-  Async closure called when `message_handler` succeeds. Receives the message and the handler's result.
+  Async closure called when `message_handler` succeeds: `Fn(BrokerMessage\<T\>, R) -> SuccessFut`. Receives the message and the handler's result.
 </ParamField>
 
 <ParamField path="on_error" type="E" required>
-  Async closure called when `message_handler` fails. Receives the message and the error.
+  Async closure called when `message_handler` fails: `Fn(BrokerMessage\<T\>, BroccoliError) -> ErrorFut`. Receives the message and the error.
 </ParamField>
 
 ```rust
@@ -584,12 +627,14 @@ queue.process_messages_with_handlers(
 ).await?;
 ```
 
+## BroccoliQueue Management Methods
+
 ## BroccoliQueue::queue_status
 
 Retrieves detailed status information about a queue.
 
 <Note>
-  This method requires the `management` feature flag.
+  This method requires the `management` feature flag enabled (`cargo build --features management`).
 </Note>
 
 <ParamField path="queue_name" type="String" required>

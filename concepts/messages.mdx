@@ -1,7 +1,7 @@
 ---
-title: "Message Types and Lifecycle in Broccoli"
+title: "Message Types, Structure, and Lifecycle in Broccoli"
 sidebarTitle: "Messages"
-description: "Learn how BrokerMessage wraps your payload with task_id, attempts, and disambiguator metadata, and how messages flow from publish to acknowledge or reject."
+description: "Learn how BrokerMessage wraps your payload with task_id, attempts, and disambiguator, and how messages flow from publish through acknowledge or reject."
 ---
 
 ## Overview
@@ -17,19 +17,15 @@ In Broccoli, every message you publish or consume is wrapped in metadata that tr
 pub struct BrokerMessage<T: Clone> {
     /// Unique identifier for the message (UUID)
     pub task_id: uuid::Uuid,
-    
+
     /// The actual message payload
     pub payload: T,
-    
+
     /// Number of processing attempts made (increments on reject)
     pub attempts: u8,
-    
+
     /// Disambiguator for fairness queue support
     pub disambiguator: Option<String>,
-    
-    /// Internal metadata (not serialized)
-    #[serde(skip)]
-    pub(crate) metadata: Option<HashMap<String, MetadataTypes>>,
 }
 ```
 
@@ -85,7 +81,6 @@ pub struct InternalBrokerMessage {
     pub payload: String,              // Serialized JSON
     pub attempts: u8,
     pub disambiguator: Option<String>,
-    pub metadata: Option<HashMap<String, MetadataTypes>>,
 }
 ```
 
@@ -143,7 +138,7 @@ The `attempts` field tracks how many times a message has been rejected:
 
 When you call `queue.reject(topic, message)`, Broccoli checks:
 
-```
+```rust
 if message.attempts < retry_strategy.max_attempts {
     // Re-enqueue the message (attempts will be incremented)
 } else {

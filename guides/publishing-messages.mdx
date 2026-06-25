@@ -1,7 +1,7 @@
 ---
-title: "Publishing Messages to Broccoli Queues"
+title: "Publishing Messages with Priority and Scheduling Features"
 sidebarTitle: "Publishing"
-description: "Publish single or batch messages to Broccoli queues with optional TTL, priority, delay, and scheduled delivery using PublishOptions."
+description: "Learn how to publish messages to Broccoli queues individually or in batches, with configurable priority, TTL, delay, and scheduled delivery options."
 ---
 
 Broccoli makes it easy to publish messages to your message queue. You can publish individual messages or large batches with just a few lines of code, and customize behavior with options like TTL, priority, and scheduled delivery.
@@ -173,7 +173,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Priority level from 1 (highest) to 5 (lowest)
 - Messages with higher priority are consumed before lower priority ones
 - **Panics** if a value outside 1-5 is provided
-- Default: 3 (medium priority)
+- No default — omit this field to publish without a priority hint
 
 **delay: `Option<Duration>`**
 - Delay before the message becomes visible in the queue

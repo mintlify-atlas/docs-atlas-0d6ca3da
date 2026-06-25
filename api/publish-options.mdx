@@ -1,39 +1,39 @@
 ---
-title: "PublishOptions: Control Message Delivery Behavior"
+title: "PublishOptions: Configure Message Delivery Behavior"
 sidebarTitle: "PublishOptions"
-description: "PublishOptions configures TTL, message priority (1-5), delivery delay, and scheduled_at timestamp for fine-grained control over when messages are delivered."
+description: "PublishOptions sets message TTL, priority (1–5), delay, and scheduling for precise control over message delivery timing and behavior."
 ---
 
-`PublishOptions` provides fine-grained control over message delivery timing and lifecycle. Use it to set message expiration times, prioritize certain messages, delay delivery, or schedule messages for future processing.
+PublishOptions provides fine-grained control over message delivery timing and lifecycle. Use it to set message expiration times (TTL), prioritize messages, delay delivery, or schedule messages for future processing.
 
 ## Struct Definition
 
 ```rust
 #[derive(Debug, Default, Clone)]
 pub struct PublishOptions {
-    pub ttl: Option<time::Duration>,
-    pub priority: Option<u8>,
-    pub delay: Option<time::Duration>,
-    pub scheduled_at: Option<time::OffsetDateTime>,
+    pub ttl: Option<time::Duration>,           // Time-to-live (time crate)
+    pub priority: Option<u8>,                  // Priority level 1–5
+    pub delay: Option<time::Duration>,         // Relative delay (time crate)
+    pub scheduled_at: Option<time::OffsetDateTime>,  // Absolute time (time crate)
 }
 ```
 
 ## Fields
 
 <ParamField path="ttl" type="Option<time::Duration>">
-  **Time-to-live**: How long the message is valid. If not consumed within this duration, the message is automatically discarded. Set to `None` (default) for messages that never expire.
+  **Time-to-live**: How long the message is valid (from `time` crate). If not consumed within this duration, the message is automatically discarded. Set to `None` (default) for messages that never expire.
 </ParamField>
 
 <ParamField path="priority" type="Option<u8>">
-  **Message priority level**: A value from 1 (highest) to 5 (lowest). Messages with higher priority are consumed first. Default is 5 (lowest priority). The `priority()` builder method panics if the value is outside the 1–5 range.
+  **Priority level**: A value from 1 (highest) to 5 (lowest). Messages with higher priority are consumed first. Defaults to `None` (no priority applied). The `priority()` builder method panics if outside 1–5.
 </ParamField>
 
 <ParamField path="delay" type="Option<time::Duration>">
-  **Relative delay**: The message will not be available for consumption until this duration has elapsed. For example, a 30-second delay means the message becomes available 30 seconds from now. Requires `enable_scheduling(true)` on the queue builder.
+  **Relative delay** (from `time` crate): The message will not be available for consumption until this duration has elapsed. For example, 30 seconds means available in 30 seconds. Requires `enable_scheduling(true)` on the queue builder.
 </ParamField>
 
 <ParamField path="scheduled_at" type="Option<time::OffsetDateTime>">
-  **Absolute scheduling time**: The exact moment when the message should become available for consumption. For example, schedule a message for 2 hours from now. Requires `enable_scheduling(true)` on the queue builder. Mutually exclusive with `delay` (or they combine, depending on broker).
+  **Absolute scheduling time** (from `time` crate): The exact moment when the message should become available for consumption. Requires `enable_scheduling(true)` on the queue builder.
 </ParamField>
 
 ## Builder Pattern

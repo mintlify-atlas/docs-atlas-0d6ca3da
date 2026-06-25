@@ -1,20 +1,20 @@
 ---
-title: "BrokerMessage<T>: Typed Message Wrapper"
+title: "BrokerMessage: Generic Message Wrapper with Metadata"
 sidebarTitle: "BrokerMessage"
-description: "BrokerMessage<T> wraps your payload with a UUID task_id, attempt count, and optional disambiguator. Learn its fields, constructors, and serde requirements."
+description: "BrokerMessage wraps your message payload with UUID task_id, attempt counter, and optional disambiguator key for fairness routing and retry handling."
 ---
 
-`BrokerMessage<T>` is a generic wrapper that pairs your message payload with metadata required for queue processing and tracking. Every message published or consumed through Broccoli is wrapped in this struct, providing a consistent interface regardless of the underlying broker implementation.
+BrokerMessage is a generic wrapper that pairs your message payload with tracking fields required for queue processing. Every message published or consumed through Broccoli is wrapped in this struct, providing a consistent interface regardless of the underlying broker implementation.
 
 ## Struct Definition
 
 ```rust
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BrokerMessage<T: Clone> {
-    pub task_id: uuid::Uuid,
-    pub payload: T,
-    pub attempts: u8,
-    pub disambiguator: Option<String>,
+    pub task_id: uuid::Uuid,           // Auto-generated UUID v4
+    pub payload: T,                     // User's message data
+    pub attempts: u8,                   // Retry attempt count
+    pub disambiguator: Option<String>,  // Optional fairness key
 }
 ```
 

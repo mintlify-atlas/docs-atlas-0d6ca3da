@@ -1,5 +1,5 @@
 ---
-title: "Get Started with Broccoli Queue in Minutes"
+title: "Broccoli Quickstart: Publish Messages in 5 Minutes"
 sidebarTitle: "Quickstart"
 description: "Learn how to install Broccoli, connect to Redis, publish a typed message, and consume it with a worker handler in under five minutes."
 ---
@@ -13,6 +13,7 @@ Get started with Broccoli in just a few steps. You'll create a publisher that se
     ```toml
     [dependencies]
     broccoli_queue = { version = "0.4.6", features = ["redis"] }
+    chrono = "0.4"
     serde = { version = "1.0", features = ["derive"] }
     tokio = { version = "1.42", features = ["full"] }
     ```
@@ -33,6 +34,7 @@ Get started with Broccoli in just a few steps. You'll create a publisher that se
 
     ```rust
     use serde::{Deserialize, Serialize};
+    use chrono;
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
     struct JobPayload {

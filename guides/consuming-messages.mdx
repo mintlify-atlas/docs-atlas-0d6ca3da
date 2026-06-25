@@ -1,7 +1,7 @@
 ---
-title: "Consuming and Processing Messages from Broccoli"
+title: "Consuming and Processing Messages with Worker Loops"
 sidebarTitle: "Consuming"
-description: "Learn how to consume messages manually or with worker loops using process_messages and process_messages_with_handlers, including acknowledge and reject patterns."
+description: "Consume Broccoli queue messages with automatic worker loops or manual low-level APIs, with full control over acknowledgment, rejection, and concurrency."
 ---
 
 Broccoli provides flexible message consumption patterns: high-level worker loops for automatic processing and low-level APIs for manual control over message lifecycle.
@@ -48,6 +48,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 The handler function receives a `BrokerMessage<T>` and should return `Result<(), BroccoliError>`:
 - If `Ok(())`: message is automatically acknowledged and removed from the queue
 - If `Err(...)`: message is automatically rejected and re-queued or dead-lettered
+
+<Warning>
+`process_messages` runs **indefinitely** in an internal loop, consuming and dispatching messages until an unrecoverable broker error occurs. It only returns `Err(BroccoliError)` when the broker itself fails. Do not call it expecting it to return normally after a finite number of messages.
+</Warning>
 
 ### process_messages_with_handlers: Extended Processing
 
@@ -97,6 +101,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 This pattern is useful when you need to log success/failure metrics or perform cleanup tasks.
+
+<Warning>
+`process_messages_with_handlers` also runs **indefinitely** in an internal loop. Like `process_messages`, it only returns `Err(BroccoliError)` on an unrecoverable broker failure. Await it in a dedicated task or as the final statement of `main`.
+</Warning>
 
 ## Manual Message Consumption
 
@@ -208,7 +216,7 @@ pub struct ConsumeOptions {
     /// Enable fairness queue round-robin (Redis only)
     pub fairness: Option<bool>,
     /// Sleep duration between tight loop iterations for graceful shutdown
-    pub consume_wait: Option<Duration>,
+    pub consume_wait: Option<std::time::Duration>,
     /// Auto-ack after successful handler execution (default: true)
     pub handler_ack: Option<bool>,
 }
@@ -241,7 +249,7 @@ queue.consume::<JobPayload>("jobs", Some(options)).await?;
 - **Redis only** — not available for RabbitMQ or SurrealDB
 - Prevents single high-volume producer from starving others
 
-**consume_wait: `Option<Duration>`** (default: zero)
+**consume_wait: `Option<std::time::Duration>`** (default: zero)
 - Sleep duration between loop iterations in `process_messages`
 - Allows Tokio to interrupt and gracefully shut down the consumer
 - Set to a small value (e.g., 1ms) for responsive shutdown

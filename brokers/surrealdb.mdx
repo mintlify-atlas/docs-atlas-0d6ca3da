@@ -1,7 +1,7 @@
 ---
-title: "SurrealDB Broker: Embedded Queue for Broccoli"
+title: "SurrealDB: Embedded Database Broker for Broccoli Queue"
 sidebarTitle: "SurrealDB"
-description: "Run Broccoli with SurrealDB for an embedded or remote queue with no external broker required — ideal for development, testing, and lightweight deployments."
+description: "Run Broccoli queue with SurrealDB — in-memory mode for testing and development, WebSocket for remote deployments, with zero external broker dependency."
 ---
 
 ## Overview
@@ -45,8 +45,10 @@ mem://
 
 ```
 ws://localhost:8000
-ws://user:password@surrealdb.example.com:8000
+ws://host:port?username=user&password=pass&ns=myns&database=mydb
 ```
+
+The port number is **required** for `ws://` connections. Credentials and namespace/database selection are passed as query parameters (defaults: `root`/`root`/`test`/`test`).
 
 - **Persistent:** Data is stored on the SurrealDB server
 - **Network:** Requires SurrealDB server to be running
@@ -284,10 +286,10 @@ Each operation uses the single shared connection. For high-throughput scenarios,
 Fairness queuing is **not supported** by the SurrealDB broker. Messages are processed in priority/timestamp order regardless of source.
 </Note>
 
-### Limited Management Features
+### No Management Feature Support
 
 <Note>
-The `queue_status()` and `size()` methods are not fully implemented for SurrealDB and may return `NotImplemented`. Use direct SurrealDB queries for introspection if needed.
+The `management` feature is **not supported** by the SurrealDB broker. The `management` feature flag only works with Redis and RabbitMQ. The `size()` method returns `NotImplemented` for SurrealDB. Use direct SurrealDB queries for queue introspection if needed.
 </Note>
 
 ### No TTL Support
@@ -412,16 +414,18 @@ If you get "Failed to connect to SurrealDB":
    curl http://localhost:8000
    ```
 
-2. Check the connection URL:
+2. Check the connection URL format — port is required and credentials go in query parameters:
    ```rust
-   // Must include port
-   "ws://localhost:8000"  // ✅ Correct
-   "ws://localhost"       // ❌ Missing port
+   // Must include port; credentials as query params
+   "ws://localhost:8000"                                              // ✅ Default credentials
+   "ws://localhost:8000?username=myuser&password=mypass&ns=app&database=queue"  // ✅ Custom credentials
+   "ws://localhost"                                                   // ❌ Missing port
+   "ws://myuser:mypass@localhost:8000"                               // ❌ Wrong format
    ```
 
-3. Verify credentials:
+3. Verify credentials using the SurrealDB CLI:
    ```bash
-   surreal sql -e "ws://user:password@localhost:8000" -u myuser -p mypassword
+   surreal sql --endpoint ws://localhost:8000 --username myuser --password mypassword
    ```
 
 ### High Concurrency Issues

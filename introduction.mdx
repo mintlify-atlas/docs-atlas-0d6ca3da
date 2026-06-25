@@ -43,6 +43,10 @@ Broccoli is a robust, asynchronous message queue library for Rust, designed as a
 Broccoli follows a clean, modular architecture:
 
 - **`BroccoliQueue`**: The main public API that applications interact with. It provides methods for publishing, consuming, and processing messages.
+- **`BrokerMessage<T>`**: The generic message wrapper your handlers receive, carrying the typed payload and message metadata (task ID, attempt count, etc.).
+- **`RetryStrategy`**: Configures whether and how many times failed messages are retried before being moved to the failed queue.
+- **`PublishOptions`**: Controls per-message publish behaviour—delay, scheduled time, TTL, and priority.
+- **`ConsumeOptions`**: Controls per-consumer behaviour—auto-acknowledgment, fairness queuing, concurrency wait, and handler acknowledgment.
 - **`Broker` trait**: A pluggable abstraction layer that defines the interface any message broker backend must implement.
 - **Backend implementations**: Concrete implementations for Redis, RabbitMQ, and SurrealDB, each handling the specifics of their respective systems.
 

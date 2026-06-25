@@ -1,7 +1,7 @@
 ---
 title: "Fair Message Distribution with Disambiguator Queues"
 sidebarTitle: "Fairness Queuing"
-description: "Use Broccoli's fairness queuing to prevent producer starvation — disambiguators split messages into per-tenant sub-queues consumed in round-robin order."
+description: "Use Redis-backed per-tenant disambiguator sub-queues with round-robin consumption to prevent producer starvation and ensure fair message distribution."
 ---
 
 Fairness queuing prevents **producer starvation** in multi-tenant systems. Instead of a single FIFO queue where one high-volume tenant can block others, fairness queuing creates per-tenant sub-queues and consumes them in round-robin order, ensuring all tenants get processing time.

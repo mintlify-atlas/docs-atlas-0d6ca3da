@@ -1,5 +1,5 @@
 ---
-title: "Management API: Queue Status and Monitoring"
+title: "Management API: Queue Status Monitoring for Broccoli"
 sidebarTitle: "Management"
 description: "The management Cargo feature unlocks queue_status() on BroccoliQueue, returning QueueStatus with live counts of pending, processing, and failed messages."
 ---
@@ -27,7 +27,7 @@ Add the `management` feature to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-broccoli_queue = { version = "0.1", features = ["redis", "management"] }
+broccoli_queue = { version = "0.4.6", features = ["redis", "management"] }
 ```
 
 If management is not enabled, the `queue_status()` method will not be available on `BroccoliQueue`, and any code calling it will fail to compile.
@@ -205,7 +205,7 @@ let message = queue.consume::<serde_json::Value>("tasks", Some(consume_opts)).aw
 |--------|-------------------|-------|
 | Redis | ✅ Fully supported | Efficient list/set operations for status queries |
 | RabbitMQ | ✅ Fully supported | Uses broker introspection APIs |
-| SurrealDB | ⚠️ Limited | Not all management operations fully implemented |
+| SurrealDB | ❌ Not supported | Management feature only works with Redis and RabbitMQ |
 
 If you attempt to call `queue_status()` on a broker that doesn't support the management feature, you will receive a `BroccoliError::NotImplemented` or `BroccoliError::QueueStatus` error.
 
@@ -323,10 +323,10 @@ The management feature is **only** active if explicitly enabled:
 
 ```toml
 # With management
-broccoli_queue = { version = "0.1", features = ["redis", "management"] }
+broccoli_queue = { version = "0.4.6", features = ["redis", "management"] }
 
 # Without management (no queue_status() available)
-broccoli_queue = { version = "0.1", features = ["redis"] }
+broccoli_queue = { version = "0.4.6", features = ["redis"] }
 ```
 
 Code using `queue_status()` will fail to compile if the feature is not enabled. Use conditional compilation if you want optional management support:

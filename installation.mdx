@@ -1,7 +1,7 @@
 ---
-title: "Installing Broccoli in Your Rust Project"
+title: "Broccoli Installation: Cargo Setup & Feature Flags"
 sidebarTitle: "Installation"
-description: "Add broccoli_queue to Cargo.toml, select a broker feature flag, and configure optional features like management and scheduling."
+description: "Add broccoli_queue to your Cargo.toml, choose a broker backend (Redis, RabbitMQ, or SurrealDB), and enable optional features like management API."
 ---
 
 Installing Broccoli is straightforward. Add it to your `Cargo.toml`, choose your broker backend via feature flags, and you're ready to start building message-driven applications.
@@ -85,7 +85,7 @@ edition = "2021"
 If you're on an older edition, you can update it by running:
 
 ```bash
-cargo fix --edition-2021
+cargo fix --edition
 ```
 
 ## Installation Verification

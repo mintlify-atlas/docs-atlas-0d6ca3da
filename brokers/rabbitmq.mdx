@@ -1,7 +1,7 @@
 ---
-title: "RabbitMQ Broker: Enterprise Messaging for Broccoli"
+title: "RabbitMQ: Enterprise Message Broker for Broccoli Queues"
 sidebarTitle: "RabbitMQ"
-description: "Configure Broccoli with RabbitMQ using AMQP, deadpool connection pooling, exchange-based routing, and the delayed-exchange plugin for message scheduling."
+description: "Configure Broccoli with RabbitMQ using AMQP protocol, deadpool pooling, topic exchanges, and scheduled message delivery via the delayed-exchange plugin."
 ---
 
 ## Overview
@@ -191,9 +191,9 @@ let queue = BroccoliQueue::builder("amqp://guest:guest@localhost:5672")
 
 Broccoli automatically sets up the necessary RabbitMQ infrastructure:
 
-1. **Exchange:** `broccoli` (type: `direct` or `x-delayed-message` with scheduling enabled)
-   - Routes messages based on queue name
-   - Uses appropriate exchange type for scheduling support
+1. **Exchange:** `broccoli` (type: `direct` without scheduling; `x-delayed-message` with `x-delayed-type=direct` when scheduling is enabled)
+   - Declared automatically on connect — no manual setup required
+   - Routes messages to queues using the queue name as the routing key
 
 2. **Queues:** Named by topic
    - Main queue: `{topic}`
@@ -232,21 +232,21 @@ let message = queue.consume::<MyTask>("tasks", Some(options)).await?;
 
 ## Priority Ordering
 
-RabbitMQ supports message priority via AMQP headers:
+RabbitMQ supports message priority via AMQP priority headers. Broccoli maps its 1–5 priority scale to AMQP using `5 - priority`, so the convention is consistent with the Redis broker:
 
-- **Priority range:** 1–5 (1 = lowest, 5 = highest)
-- **Default:** 5
+- **Priority range:** 1–5 (1 = highest priority, 5 = lowest priority)
+- **Default:** 5 (lowest)
 
 ```rust
 let options = PublishOptions {
-    priority: Some(1),  // Highest priority
+    priority: Some(1),  // Highest priority — delivered first
     ..Default::default()
 };
 
 queue.publish("tasks", None, &task, Some(options)).await?;
 ```
 
-High-priority messages are delivered before lower-priority ones.
+Higher-priority messages (lower numeric value) are delivered before lower-priority ones.
 
 ## Message Scheduling
 
@@ -311,6 +311,31 @@ let queue = BroccoliQueue::builder("amqp://guest:guest@localhost:5672")
 - Message rejected → re-published to the main queue
 - Attempts counter incremented with each retry
 - After max attempts → moved to failed queue via DLX
+
+## Management and Monitoring
+
+RabbitMQ broker supports the **management feature** for queue introspection and debugging. The RabbitMQ Management UI also provides real-time queue monitoring:
+
+```rust
+#[cfg(feature = "management")]
+{
+    let status = queue.queue_status("my_queue").await?;
+    println!("Queue: {}", status.name);
+    println!("Size: {}", status.size);
+}
+```
+
+<Note>
+The management feature requires the `management` feature flag in `Cargo.toml`:
+
+```toml
+broccoli_queue = { version = "0.4.6", features = ["rabbitmq", "management"] }
+```
+
+Note: `size()` returns `NotImplemented` for RabbitMQ. Use the RabbitMQ Management UI at `http://localhost:15672` for detailed queue metrics.
+</Note>
+
+Access the RabbitMQ Management UI at **`http://localhost:15672`** (default credentials: `guest:guest`) to monitor queues, connections, and message flow in real-time.
 
 ## Limitations
 

@@ -1,7 +1,7 @@
 ---
-title: "Redis Broker: Default Backend for Broccoli Queue"
+title: "Redis: Default Broker with Fairness for Broccoli Queue"
 sidebarTitle: "Redis"
-description: "Use Redis as Broccoli's message broker with bb8 connection pooling, priority sorted sets, fairness sub-queues, and native message scheduling."
+description: "Use Redis with bb8 connection pooling, priority-ordered queues, fairness mode for round-robin distribution, and native message scheduling for Broccoli."
 ---
 
 ## Overview
@@ -140,9 +140,9 @@ Message consumption uses **Redis Lua scripting** for atomicity. When a message i
 
 Redis uses **sorted sets** with priority-based scoring:
 
-- **Score calculation:** `priority * 1e15 + timestamp_nanos`
+- **Score calculation:** `priority × timestamp_nanos`
 - **Priority range:** 1–5 (where 1 = highest priority)
-- **Example:** A priority-1 message added at nanosecond 1000 has score `1e15 + 1000`
+- **Example:** A priority-1 message added at nanosecond 1000 has score `1000`, while a priority-5 message at the same nanosecond has score `5000` and is consumed later
 
 Higher priority messages are consumed first (ZPOPMIN returns lowest score first, which corresponds to highest priority).
 

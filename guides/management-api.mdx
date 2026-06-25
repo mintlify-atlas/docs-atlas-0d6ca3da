@@ -1,7 +1,7 @@
 ---
-title: "Inspecting Queue Status with the Management API"
+title: "Queue Status Visibility and Monitoring with Management API"
 sidebarTitle: "Management API"
-description: "Enable the management Cargo feature to access queue_status() for real-time visibility into queue depth, processing counts, and failed message totals."
+description: "Enable the management feature to query real-time queue metrics including size, in-flight message count, failed totals, and per-tenant disambiguator counts."
 ---
 
 The Management API provides real-time visibility into queue health and status. It's useful for monitoring, alerting, and debugging production systems.
@@ -12,7 +12,7 @@ Add the `management` feature to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-broccoli_queue = { version = "0.1", features = ["redis", "management"] }
+broccoli_queue = { version = "0.4", features = ["redis", "management"] }
 ```
 
 Available features to combine with `management`:
@@ -24,7 +24,7 @@ Example with multiple features:
 
 ```toml
 [dependencies]
-broccoli_queue = { version = "0.1", features = ["redis", "rabbitmq", "management"] }
+broccoli_queue = { version = "0.4", features = ["redis", "rabbitmq", "management"] }
 ```
 
 ## queue_status() Method
@@ -97,7 +97,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-broccoli_queue = { version = "0.1", features = ["redis", "management"] }
+broccoli_queue = { version = "0.4", features = ["redis", "management"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 ```

@@ -1,7 +1,7 @@
 ---
-title: "Broker Backends: Redis, RabbitMQ, and SurrealDB"
+title: "Broccoli Broker Backends: Redis, RabbitMQ, SurrealDB"
 sidebarTitle: "Brokers"
-description: "Broccoli abstracts broker-specific logic behind the Broker trait. Choose Redis for simplicity, RabbitMQ for enterprise messaging, or SurrealDB for embedded queuing."
+description: "Broccoli abstracts broker backends behind the Broker trait. Redis for simplicity, RabbitMQ for enterprise messaging, SurrealDB for embedded queuing."
 ---
 
 ## Overview
@@ -76,7 +76,7 @@ Broccoli auto-detects your broker backend from the connection URL prefix. Pass y
 
 <Tabs>
 <Tab title="Redis">
-```
+```bash
 redis://localhost:6379
 redis://redis-server:6379/0
 redis://username:password@redis-server:6379
@@ -84,7 +84,7 @@ redis://username:password@redis-server:6379
 </Tab>
 
 <Tab title="RabbitMQ">
-```
+```bash
 amqp://localhost:5672
 amqp://guest:guest@rabbitmq-server:5672
 amqp://user:pass@rabbitmq-server:5672/vhost
@@ -92,7 +92,7 @@ amqp://user:pass@rabbitmq-server:5672/vhost
 </Tab>
 
 <Tab title="SurrealDB">
-```
+```bash
 ws://localhost:8000
 ws://surrealdb-server:8000
 mem://

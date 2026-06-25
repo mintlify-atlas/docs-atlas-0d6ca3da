@@ -1,29 +1,29 @@
 ---
 title: "ConsumeOptions: Control Message Consumption Behavior"
 sidebarTitle: "ConsumeOptions"
-description: "ConsumeOptions configures auto-acknowledgment, fairness queue routing, inter-loop sleep duration, and post-handler acknowledge behavior for consumers."
+description: "ConsumeOptions configures auto-acknowledgment, fairness routing, loop sleep, and post-handler acknowledgment behavior for message consumers."
 ---
 
-`ConsumeOptions` provides fine-grained control over how messages are consumed from the queue. Use it to enable auto-acknowledgment, route messages fairly across disambiguators, control loop behavior in `process_messages`, and manage post-handler acknowledgment.
+ConsumeOptions provides fine-grained control over how messages are consumed from the queue. Use it to enable auto-acknowledgment, route messages fairly across disambiguators, control loop behavior in process_messages, and manage post-handler acknowledgment.
 
 ## Struct Definition
 
 ```rust
 #[derive(Debug, Clone)]
 pub struct ConsumeOptions {
-    pub auto_ack: Option<bool>,
-    pub fairness: Option<bool>,
-    pub consume_wait: Option<std::time::Duration>,
-    pub handler_ack: Option<bool>,
+    pub auto_ack: Option<bool>,                   // Auto-ack on consume
+    pub fairness: Option<bool>,                   // Round-robin fairness
+    pub consume_wait: Option<std::time::Duration>, // Loop sleep (std Duration)
+    pub handler_ack: Option<bool>,                // Auto-ack after handler
 }
 
 impl Default for ConsumeOptions {
     fn default() -> Self {
         Self {
-            auto_ack: Some(false),
-            fairness: None,
-            consume_wait: None,
-            handler_ack: Some(true),
+            auto_ack: Some(false),       // Manual ack/reject required
+            fairness: None,              // Fairness disabled
+            consume_wait: None,          // No sleep
+            handler_ack: Some(true),     // Auto-ack after handler success
         }
     }
 }
@@ -40,7 +40,7 @@ impl Default for ConsumeOptions {
 </ParamField>
 
 <ParamField path="consume_wait" type="Option<std::time::Duration>">
-  **Loop sleep duration**: In tight consumer loops (especially in `process_messages`), sleep for this duration between iterations to allow tokio task cancellation. Default is zero (no sleep). Recommended: set to a small non-zero value (e.g., 10ms) if tasks may need to be cancelled.
+  **Loop sleep duration** (std Duration, NOT time crate): In tight consumer loops, sleep for this duration between iterations to allow tokio task cancellation. Default is zero (no sleep). Recommended: set to a small non-zero value (e.g., 10ms) if tasks may need to be cancelled.
 </ParamField>
 
 <ParamField path="handler_ack" type="Option<bool>">

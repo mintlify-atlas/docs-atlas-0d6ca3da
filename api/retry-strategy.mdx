@@ -1,24 +1,24 @@
 ---
-title: "RetryStrategy: Configure Failed Message Retry Behavior"
+title: "RetryStrategy: Configure Retry Behavior and Limits"
 sidebarTitle: "RetryStrategy"
-description: "RetryStrategy sets the maximum retry attempts and enables or disables retries for failed messages, controlling how Broccoli routes them to the dead-letter queue."
+description: "RetryStrategy defines maximum retry attempts and enables or disables retries to control when messages automatically move to dead-letter queues."
 ---
 
-`RetryStrategy` defines how failed messages are handled across Broccoli queues. Use it to configure the number of retry attempts and whether to retry messages at all, controlling when messages are moved to the dead-letter queue.
+RetryStrategy defines how failed messages are handled across Broccoli queues. Use it to configure the number of retry attempts and whether to retry messages at all, controlling when messages are moved to the dead-letter queue.
 
 ## Struct Definition
 
 ```rust
 pub struct RetryStrategy {
-    pub retry_failed: bool,
-    pub attempts: Option<u8>,
+    pub retry_failed: bool,      // Enable/disable retries
+    pub attempts: Option<u8>,    // Max attempts (default: 3)
 }
 
 impl Default for RetryStrategy {
     fn default() -> Self {
         Self {
-            retry_failed: true,
-            attempts: Some(3),
+            retry_failed: true,     // Retries enabled
+            attempts: Some(3),      // Up to 3 attempts
         }
     }
 }
@@ -38,39 +38,22 @@ impl Default for RetryStrategy {
 
 ### RetryStrategy::new
 
-Creates a new retry strategy with default settings (3 attempts, retries enabled).
+Creates a new retry strategy with default settings (3 attempts, retries enabled). This is a `const fn`.
 
 ```rust
-impl RetryStrategy {
-    pub const fn new() -> Self {
-        Self {
-            retry_failed: true,
-            attempts: Some(3),
-        }
+pub const fn new() -> Self {
+    Self {
+        retry_failed: true,
+        attempts: Some(3),
     }
 }
 ```
 
 Equivalent to `RetryStrategy::default()`.
 
-### RetryStrategy::default
+### RetryStrategy::with_attempts
 
-Creates a default retry strategy (3 attempts, retries enabled).
-
-```rust
-impl Default for RetryStrategy {
-    fn default() -> Self {
-        Self {
-            retry_failed: true,
-            attempts: Some(3),
-        }
-    }
-}
-```
-
-### with_attempts
-
-Sets the maximum number of retry attempts.
+Sets the maximum number of retry attempts. This is a `const fn`.
 
 ```rust
 pub const fn with_attempts(mut self, attempts: u8) -> Self {
@@ -83,9 +66,9 @@ pub const fn with_attempts(mut self, attempts: u8) -> Self {
   Maximum number of retry attempts (1–255)
 </ParamField>
 
-### retry_failed
+### RetryStrategy::retry_failed
 
-Enables or disables message retrying.
+Enables or disables message retrying. This is a `const fn`.
 
 ```rust
 pub const fn retry_failed(mut self, retry_failed: bool) -> Self {
